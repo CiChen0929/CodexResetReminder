@@ -12,6 +12,10 @@ A small Windows widget for Codex. The ring shows the remaining five-hour allowan
 
 Right-click **Software updates** to check now, see the last successful check, disable automatic checks or restore a skipped version. By default, the widget checks the latest stable release on GitHub once every 24 hours while running. Failed checks retry after an hour. The request contains no Codex credentials or usage data. **Later** defers the prompt to the next daily check. Only **Update now** downloads the EXE. You can cancel during download. The widget verifies its size, SHA-256 digest from GitHub, assembly name and version, then replaces the executable and restarts with your settings. If the new process fails to confirm startup within 30 seconds, the helper attempts to restore and restart the previous version. Use a writable local folder. Releases are unsigned, so verification relies on GitHub and the repository owner. Versions before 1.3.0 require a manual upgrade.
 
+**Ring while locked** is on by default. Turn it off in the right-click menu for popup-only reminders while locked, without replay on unlock. Silent mode and volume still apply. This option does not prevent sleep.
+
+The optional **Stay awake on AC** menu setting requests system and process availability while an audible alarm is pending and the PC is plugged in. It allows locking and display timeout. It can increase power use. Manual sleep, lid closure, shutdown and OS power policies may prevent timely alerts. The widget refreshes on resume and retries interrupted reminders.
+
 Under **Alert sound**, adjust the alarm volume (0–100%) independently of Windows. The slider works during playback. Fade in starts at 25% of the selected volume and reaches it over 3, 5, 10 or 15 seconds. Select Off for immediate playback at the chosen level. Defaults are 100% and 5 seconds. The ramp runs once per alert, including when a short sound repeats. Previews and imports use the same settings.
 
 Choose Dawn · Variation 1 (default), Joy · Variation 7, Night · Aria, Metal pipe falling, or silent mode. You can also import a local WAV or MP3. Keep the file in place. Previews play the full audio once unless stopped. Alarms repeat only when another full play fits within five minutes. The five-minute limit still applies to long imports. Stop or snooze for five minutes from the popup. Removed presets and missing custom files fall back to Dawn. Inferred early resets also use the selected alarm. Preview and sound selection are disabled while a real reminder is open. The cancel snooze command shows the scheduled time.
@@ -37,6 +41,10 @@ Run `.\build.ps1` in Windows PowerShell to produce `bin\CodexResetReminder.exe`.
 1. 从[发布页](https://github.com/CiChen0929/CodexResetReminder/releases)下载未签名的 **CodexResetReminder.exe**，在安装了 .NET Framework 4.8 的 Windows 10 或 11 上运行。
 2. 先在微软商店版 Codex 登录 ChatGPT 账号。之后可以完全退出 Codex 桌面端，单独运行悬浮窗。悬停查看重置时间，拖动调整位置，双击隐藏，单击托盘图标找回。
 3. 右键打开「用量详情」查看五小时和每周额度，也可设置「提醒声音」或开启「登录时启动」。自启时默认收在托盘。
+
+右键菜单中的「锁屏时响铃」默认开启。取消勾选后，锁屏期间到期的提醒只保留弹窗，解锁后不补响。静音和音量设置仍然有效。此开关不改变电脑睡眠行为。
+
+右键勾选「接电时保持运行」后，在接通电源且有待响闹铃时，程序请求 Windows 暂缓自动睡眠。仍可锁屏、熄屏，耗电会增加。拔电、静音、退出程序或没有待响提醒时释放请求。手动睡眠、合盖、关机或系统电源策略仍可能影响准时提醒。恢复运行后会刷新额度，并尝试补响被中断的提醒。
 
 在「提醒声音」中拖动「闹铃音量」滑块（0–100%），播放时也能调整，不改变 Windows 或其他应用的音量。「渐响」从设定音量的 25% 开始，可选 3、5、10、15 秒或关闭。默认音量 100%，渐响 5 秒。每次提醒只渐响一次，短铃声循环时音量会继续上升。试听和导入的音频使用相同设置。
 

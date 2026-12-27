@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.6.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.6.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.8.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.8.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.6\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.8\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -283,6 +283,8 @@ class Reminder {
         worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs args){
             checking=false;
             HandleAccount(args.Error==null?args.Result as Entry:null);
+            if(liveFailed && DateTimeOffset.UtcNow.ToUnixTimeSeconds()<readyAt+30)
+                nextPoll=Math.Min(nextPoll,DateTimeOffset.UtcNow.ToUnixTimeSeconds()+5);
             worker.Dispose();
             Check();
         };
@@ -329,18 +331,161 @@ class Reminder {
     static void CancelSnooze(){
         snoozeUntil=snoozeOrigin=0;snoozeEarly=false;SaveState();
     }
-    static void ShowNotice(long time,bool test,bool early=false) {
+    // Never request display power or away mode. Windows releases the requests on process exit.
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    struct ReasonContext {
+        public uint Version,Flags;
+        public string Reason;
+        public IntPtr Reserved1,Reserved2,Reserved3;
+    }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle PowerCreateRequest(ref ReasonContext reason);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool PowerSetRequest(Microsoft.Win32.SafeHandles.SafeFileHandle handle,int kind);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool PowerClearRequest(Microsoft.Win32.SafeHandles.SafeFileHandle handle,int kind);
+    const int SystemRequired=1,ExecutionRequired=3;
+    static Microsoft.Win32.SafeHandles.SafeFileHandle powerHandle;
+    static bool keepOnAC,executionHeld;
+    static string powerFile=Path.Combine(folder,"keep-on-ac.txt");
+    static long lastPulse,readyAt,ringAt,alarmStarted,retryPowerAt;
+    static int resumeSignal;
+    static volatile bool sessionLocked;
+    static volatile bool ringWhileLocked=true;
+    static string lockMuteFile=Path.Combine(folder,"mute-while-locked.txt");
+    static long lockFrom,lockUntil;
+    static int cancelOnLock;
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll")]
+    static extern bool WTSQuerySessionInformationW(IntPtr server,int session,int kind,out IntPtr data,out int bytes);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr data);
+    static bool IsLockedAtStartup(){
+        // WTS_CURRENT_SESSION, WTSSessionInfoEx. Level 1 data begins at byte 8.
+        IntPtr data;int bytes;
+        if(!WTSQuerySessionInformationW(IntPtr.Zero,-1,25,out data,out bytes))return false;
+        try{
+            return bytes>=20 && System.Runtime.InteropServices.Marshal.ReadInt32(data)==1 &&
+                System.Runtime.InteropServices.Marshal.ReadInt32(data,16)==0;
+        }finally{WTSFreeMemory(data);}
+    }
+    static bool AllowSound(long due){
+        if(ringWhileLocked)return true;
+        if(sessionLocked)return false;
+        long end=System.Threading.Interlocked.Read(ref lockUntil);
+        long start=System.Threading.Interlocked.Read(ref lockFrom);
+        return end==0 || due<start || due>end;
+    }
+    static void AddLockMenu(ContextMenuStrip menu){
+        ringWhileLocked=!File.Exists(lockMuteFile);
+        var item=new ToolStripMenuItem(T("锁屏时响铃","Ring while locked")){Checked=ringWhileLocked};
+        item.Click+=delegate {
+            try{
+                if(ringWhileLocked)File.WriteAllText(lockMuteFile,"mute");else File.Delete(lockMuteFile);
+                ringWhileLocked=!ringWhileLocked;item.Checked=ringWhileLocked;
+                if(!ringWhileLocked && sessionLocked)StopAlert();
+            }catch(Exception){MessageBox.Show(T("无法保存锁屏提醒设置。","Could not save the lock screen sound setting."));}
+        };
+        menu.Items.Add(item);
+    }
+    static bool replayAfterUnlock;
+    static void ReleasePower(){
+        if(powerHandle==null)return;
+        if(executionHeld)PowerClearRequest(powerHandle,ExecutionRequired);
+        PowerClearRequest(powerHandle,SystemRequired);
+        powerHandle.Dispose();powerHandle=null;executionHeld=false;
+    }
+    static bool NeedPower(long now,bool online){
+        return keepOnAC && online && !paused && !awaitingAccount && toneIndex!=5 && volume>0 &&
+            ((pending>now && pending>sent) || snoozeUntil>0 || ringAt>0 || (alarmStarted>0 && now-alarmStarted<300));
+    }
+    static void UpdatePower(long now){
+        if(!NeedPower(now,keepOnAC && SystemInformation.PowerStatus.PowerLineStatus==PowerLineStatus.Online)){
+            ReleasePower();return;
+        }
+        if(powerHandle!=null || now<retryPowerAt)return;
+        var reason=new ReasonContext{Flags=1,Reason=T("等待 Codex 额度重置闹铃","Waiting for a Codex quota alarm")};
+        var handle=PowerCreateRequest(ref reason);
+        if(handle.IsInvalid || !PowerSetRequest(handle,SystemRequired)){
+            handle.Dispose();retryPowerAt=now+60;return;
+        }
+        powerHandle=handle;
+        executionHeld=PowerSetRequest(handle,ExecutionRequired);
+    }
+    static void AddPowerMenu(ContextMenuStrip menu){
+        keepOnAC=File.Exists(powerFile);
+        var item=new ToolStripMenuItem();
+        menu.Items.Add(item);
+        menu.Opening+=delegate {
+            item.Checked=keepOnAC;
+            item.Text=T("接电时保持运行","Stay awake on AC");
+            if(keepOnAC)item.Text+="  ·  "+(powerHandle!=null?
+                (executionHeld?T("已生效","Active"):T("部分生效","Limited")):
+                retryPowerAt>DateTimeOffset.UtcNow.ToUnixTimeSeconds()?T("请求失败","Request failed"):T("未生效","Inactive"));
+        };
+        item.Click+=delegate {
+            try{
+                if(keepOnAC)File.Delete(powerFile);else File.WriteAllText(powerFile,"on");
+                keepOnAC=!keepOnAC;retryPowerAt=0;UpdatePower(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }catch(Exception){MessageBox.Show(T("无法保存接电设置。","Could not save the AC power setting."));}
+        };
+    }
+    static void OnPower(object sender,PowerModeChangedEventArgs e){
+        if(e.Mode==PowerModes.Resume)System.Threading.Interlocked.Exchange(ref resumeSignal,1);
+    }
+    static void OnSession(object sender,SessionSwitchEventArgs e){
+        if(e.Reason==SessionSwitchReason.SessionLock){
+            sessionLocked=true;
+            System.Threading.Interlocked.Exchange(ref lockFrom,DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if(!ringWhileLocked){
+                System.Threading.Interlocked.Increment(ref generation);
+                System.Threading.Interlocked.Exchange(ref cancelOnLock,1);
+            }
+        }
+        if(e.Reason==SessionSwitchReason.SessionUnlock){
+            if(sessionLocked)System.Threading.Interlocked.Exchange(ref lockUntil,DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            sessionLocked=false;System.Threading.Interlocked.Exchange(ref resumeSignal,1);
+        }
+    }
+    // The UI timer may be suspended during Modern Standby without a Resume event.
+    static void ObserveWake(long now){
+        if(System.Threading.Interlocked.Exchange(ref cancelOnLock,0)!=0)StopAlert();
+        long previous=lastPulse;lastPulse=now;
+        bool gap=previous!=0 && now-previous>=15;
+        if(System.Threading.Interlocked.Exchange(ref resumeSignal,0)==0 && !gap)return;
+        ReleasePower();retryPowerAt=0;nextPoll=0;readyAt=now+3;
+        if(RealNoticeOpen() && popup.Audible && volume>0 &&
+           (replayAfterUnlock || (gap && alarmStarted>0 && previous-alarmStarted<300))){
+            StopAlert();ringAt=readyAt;
+        }
+    }
+    static void StartRealAlarm(long now){
+        if(sessionLocked && !ringWhileLocked){StopAlert();return;}
+        replayAfterUnlock=sessionLocked;
+        if(now<readyAt){ringAt=readyAt;return;}
+        ringAt=0;alarmStarted=now;Ring(true);
+    }
+    static void RecoveryTick(long now){
+        ObserveWake(now);
+        if(ringAt!=0 && now>=ringAt){
+            ringAt=0;
+            if(RealNoticeOpen() && popup.Audible && !paused && volume>0)StartRealAlarm(now);
+        }
+        UpdatePower(now);
+    }
+    static void ShowNotice(long time,bool test,bool early=false,long snoozeDue=0) {
         if(test && RealNoticeOpen()){popup.Activate();return;}
         if(!test && snoozeUntil!=0)CancelSnooze();
         if(popup!=null && !popup.IsDisposed) popup.Close();
-        popup=BuildNotice(time,test,early);
+        popup=BuildNotice(time,test,early,snoozeDue);
         var area=Screen.PrimaryScreen.WorkingArea;
         popup.Location=new Point(area.Right-popup.Width-16,area.Bottom-popup.Height-16);
         popup.Show();
-        if(popup.Audible)Ring(!popup.Preview);
+        if(popup.Audible){
+            if(test)Ring();else StartRealAlarm(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
     }
-    static Notice BuildNotice(long time,bool test,bool early){
-        var notice=new Notice {Preview=test,Audible=toneIndex!=5,Text=test?T("Codex 提醒预览","Codex reminder preview"):T("Codex 用量提醒","Codex usage reminder"),TopMost=true,ShowInTaskbar=false,
+    static Notice BuildNotice(long time,bool test,bool early,long snoozeDue=0){
+        var notice=new Notice {Preview=test,Audible=toneIndex!=5 && (test || AllowSound(snoozeDue>0?snoozeDue:time)),Text=test?T("Codex 提醒预览","Codex reminder preview"):T("Codex 用量提醒","Codex usage reminder"),TopMost=true,ShowInTaskbar=false,
             FormBorderStyle=FormBorderStyle.FixedToolWindow,StartPosition=FormStartPosition.Manual,
             ClientSize=new Size(380,153),BackColor=Color.White,Font=new Font(UiFont,14,GraphicsUnit.Pixel)};
         notice.Controls.Add(new Label {Text=early?T("检测到五小时额度提前重置","Early reset detected"):T("五小时额度已到重置时间","5-hour reset time reached"),AutoSize=true,Location=new Point(18,14),
@@ -394,6 +539,7 @@ class Reminder {
     }
     static void Check() {
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ObserveWake(now);
         long old=pending, previous=sent, before=used;
         bool failed=liveFailed && !paused;
         if(incoming!=null){ApplyEntry(incoming,true);incoming=null;}
@@ -692,6 +838,7 @@ class Reminder {
         }finally{Mci("close "+alias);}
     }
     static void StopAlert(){
+        ringAt=alarmStarted=0;replayAfterUnlock=false;
         System.Threading.Interlocked.Increment(ref generation);
     }
     // MCI needs a file path. Only unpack the selected sound while it is in use.
@@ -718,14 +865,19 @@ class Reminder {
     static void Ring(bool loop=false){
         int ticket=System.Threading.Interlocked.Increment(ref generation);
         int selected=toneIndex;string path=custom;
-        if(selected==5)return;
+        if(selected==5 || (sessionLocked && !ringWhileLocked))return;
         StartAudioWorker(delegate {
             lock(audioLock){
-                if(ticket!=generation)return;
-                try{
-                    if(selected==4 && CustomAudio(path,true,ticket,loop))return;
-                    if(EmbeddedAudio(selected==4?0:selected,true,ticket,loop))return;
-                }catch(Exception){}
+                // Audio devices may still be reconnecting after standby.
+                for(int attempt=0;attempt<(loop?3:1);attempt++){
+                    for(int wait=0;wait<attempt*2000 && ticket==generation;wait+=100)
+                        System.Threading.Thread.Sleep(100);
+                    if(ticket!=generation)return;
+                    try{
+                        if(selected==4 && CustomAudio(path,true,ticket,loop))return;
+                        if(EmbeddedAudio(selected==4?0:selected,true,ticket,loop))return;
+                    }catch(Exception){}
+                }
                 // A system beep would bypass the user's volume or mute setting.
                 if(ticket==generation && tray!=null && volume>0)try{
                     tray.ShowBalloonTip(4000,"Codex Reset Reminder",T("无法播放闹铃，请检查音频设备。","Alarm playback failed. Check your audio device."),ToolTipIcon.Warning);
@@ -936,6 +1088,78 @@ class Reminder {
         }finally{
             File.Delete(soundFile);File.Delete(soundFile+".tmp");soundFile=original;
         }
+    }
+    static int LockMenuTest(){
+        lockMuteFile=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        try{
+            using(var menu=new ContextMenuStrip()){
+                AddLockMenu(menu);
+                var item=(ToolStripMenuItem)menu.Items[0];
+                if(!item.Checked || !ringWhileLocked)return 111;
+                OnSession(null,new SessionSwitchEventArgs(SessionSwitchReason.SessionLock));
+                using(var n=BuildNotice(now,false,false))if(!n.Audible)return 112;
+                OnSession(null,new SessionSwitchEventArgs(SessionSwitchReason.SessionUnlock));
+                item.PerformClick();
+                if(item.Checked || !File.Exists(lockMuteFile))return 113;
+            }
+            using(var menu=new ContextMenuStrip()){
+                AddLockMenu(menu);
+                if(ringWhileLocked)return 114;
+                ringAt=now+2;alarmStarted=now-1;
+                OnSession(null,new SessionSwitchEventArgs(SessionSwitchReason.SessionLock));
+                ObserveWake(now);
+                if(ringAt!=0 || alarmStarted!=0 || AllowSound(now))return 115;
+                using(var n=BuildNotice(now,false,true))if(n.Audible)return 116;
+                OnSession(null,new SessionSwitchEventArgs(SessionSwitchReason.SessionUnlock));
+                lockFrom=now-60;lockUntil=now;
+                ObserveWake(now+1);
+                using(var n=BuildNotice(now-10,false,false))if(n.Audible || ringAt!=0)return 117;
+                using(var n=BuildNotice(now-350,false,false,now-50))if(n.Audible)return 118;
+                using(var n=BuildNotice(now-10,false,false,now+290))if(!n.Audible)return 119;
+                if(!AllowSound(now+1))return 120;
+                menu.Items[0].PerformClick();
+                if(!ringWhileLocked || File.Exists(lockMuteFile))return 121;
+                toneIndex=5;
+                using(var n=BuildNotice(now,false,false))if(n.Audible)return 122;
+            }
+            return 0;
+        }finally{File.Delete(lockMuteFile);}
+    }
+    static int WakeTest(){
+        long now=10000;
+        keepOnAC=true;awaitingAccount=false;pending=now+18000;
+        if(!NeedPower(now,true) || NeedPower(now,false))return 91;
+        paused=true;if(NeedPower(now,true))return 92;
+        paused=false;toneIndex=5;if(NeedPower(now,true))return 93;
+        toneIndex=0;volume=0;if(NeedPower(now,true))return 94;
+        volume=100;pending=0;if(NeedPower(now,true))return 95;
+        snoozeUntil=now+10;if(!NeedPower(now,true))return 96;
+        snoozeUntil=0;nextPoll=now+60;lastPulse=now-174;
+        ObserveWake(now);
+        if(nextPoll!=0 || readyAt!=now+3 || ringAt!=0)return 97;
+        using(popup=BuildNotice(now-174,false,false)){
+            StartRealAlarm(now);
+            if(ringAt!=now+3 || alarmStarted!=0)return 98;
+            StopAlert();if(ringAt!=0 || NeedPower(now,true))return 99;
+            OnSession(null,new SessionSwitchEventArgs(SessionSwitchReason.SessionLock));
+            if(!sessionLocked)return 100;
+            replayAfterUnlock=true;alarmStarted=now-400;
+            OnSession(null,new SessionSwitchEventArgs(SessionSwitchReason.SessionUnlock));
+            ObserveWake(now+1);
+            if(sessionLocked || ringAt!=now+4 || replayAfterUnlock)return 101;
+            ObserveWake(now+2);if(ringAt!=now+4)return 102;
+            StopAlert();ObserveWake(now+600);if(ringAt!=0)return 103;
+            alarmStarted=now+598;ObserveWake(now+1000);
+            if(ringAt!=now+1003)return 104;
+            StopAlert();
+        }
+        using(popup=BuildNotice(now,true,false)){
+            OnPower(null,new PowerModeChangedEventArgs(PowerModes.Resume));
+            ObserveWake(now+1001);
+            if(ringAt!=0 || readyAt!=now+1004)return 105;
+        }
+        return 0;
     }
     static int NoticeTest(){
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1485,6 +1709,8 @@ class Reminder {
             using(var bmp=RenderDetails(args.Contains("125")?1.25f:1f,args.Contains("dark"),0))bmp.Save("details.png");
             return 0;
         }
+        if(args.Contains("--lock-test"))return LockMenuTest();
+        if(args.Contains("--wake-test"))return WakeTest();
         if(args.Contains("--volume-test"))return VolumeTest();
         if(args.Contains("--notice-test"))return NoticeTest();
         if(args.Contains("--self-test"))return SelfTest();
@@ -1557,6 +1783,8 @@ class Reminder {
                 }}catch(Exception){MessageBox.Show(T("无法修改登录启动设置。","Could not update sign-in settings."));}
             };
             menu.Items.Add(startup);
+            AddLockMenu(menu);
+            AddPowerMenu(menu);
             AddUpdateMenu(menu);
             menu.Items.Add(T("退出","Exit"),null,delegate {Application.Exit();});
             using(tray=new NotifyIcon {Icon=AppIcons.Small,ContextMenuStrip=menu,Visible=true})
@@ -1568,7 +1796,8 @@ class Reminder {
                 var pulse=new Timer {Interval=750};
                 bool initial=!args.Contains("--tray");
                 pulse.Tick+=delegate {
-                    if(!awaitingAccount && !paused && snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false,snoozeEarly);
+                    RecoveryTick(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    if(!awaitingAccount && !paused && snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false,snoozeEarly,snoozeUntil);
                     if(nextPoll==0)Poll(true);
                     if(initial || wake.WaitOne(0)){
                         bool firstShow=initial;initial=false;OpenPanel();
@@ -1579,7 +1808,18 @@ class Reminder {
                     else if(panel!=null && panel.Visible)UpdatePanel();
                 };
                 pulse.Start();
-                Application.Run();
+                SystemEvents.PowerModeChanged+=OnPower;
+                SystemEvents.SessionSwitch+=OnSession;
+                if(IsLockedAtStartup()){
+                    sessionLocked=true;
+                    System.Threading.Interlocked.Exchange(ref lockFrom,0);
+                }
+                try{Application.Run();}
+                finally{
+                    SystemEvents.PowerModeChanged-=OnPower;
+                    SystemEvents.SessionSwitch-=OnSession;
+                    ReleasePower();
+                }
                 StopAlert();
                 lock(audioLock){} // Wait for MCI close and temporary file cleanup.
             }
