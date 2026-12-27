@@ -7,6 +7,9 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
+[assembly:System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
     static string T(string zh,string en){return chinese?zh:en;}
@@ -18,8 +21,8 @@ class Reminder {
     static string state = Path.Combine(folder,"timer.txt");
     const string run = @"Software\Microsoft\Windows\CurrentVersion\Run", name = "CodexResetReminder";
     static readonly byte[] block=new byte[16384], line=new byte[32768];
-    static string lastPath;
-    static long lastLength,lastWrite;
+
+
     static NotifyIcon tray;
     static ToolStripMenuItem status, startup;
     static long pending, sent, used=-1;
@@ -102,28 +105,124 @@ class Reminder {
             return stop==0 && count>0 && count<=line.Length?ParseLine(count):null;
         }
     }
-    static void Scan() {
-        var files=new DirectoryInfo(Path.Combine(home,"sessions")).EnumerateFiles("*.jsonl",SearchOption.AllDirectories)
-            .Where(f=>f.LastWriteTimeUtc>DateTime.UtcNow.AddDays(-7)).OrderByDescending(f=>f.LastWriteTimeUtc);
-        foreach(var f in files) {
-            if(f.LastWriteTimeUtc<latest.UtcDateTime.AddSeconds(-2)) break;
-            try {
-                if(f.FullName==lastPath && f.Length==lastLength && f.LastWriteTimeUtc.Ticks==lastWrite)continue;
+    class Stamp {public long size,ticks;}
+    static readonly System.Collections.Generic.Dictionary<string,Stamp> seen=new System.Collections.Generic.Dictionary<string,Stamp>();
+    static bool live,checking,liveFailed;
+    static long nextPoll;
+    static Entry incoming;
+    static void ApplyEntry(Entry e,bool fromServer){
+        if(e==null || e.timestamp<latest)return;
+        if(!fromServer && e.timestamp<DateTimeOffset.UtcNow.AddMinutes(-3) &&
+           (pending>0 || e.primary.resets_at<=DateTimeOffset.UtcNow.ToUnixTimeSeconds()))return;
+        if(!fromServer && !Stale()){
+            if(e.primary.resets_at==pending && e.primary.used_percent<used)return;
+            if(e.primary.resets_at!=pending && pending>DateTimeOffset.UtcNow.ToUnixTimeSeconds() && live){
+                if(!checking && nextPoll-DateTimeOffset.UtcNow.ToUnixTimeSeconds()<50)nextPoll=0;
+                return;
+            }
+            if(week!=null && week.resets_at>DateTimeOffset.UtcNow.ToUnixTimeSeconds() &&
+               (e.secondary==null || (e.secondary.resets_at==week.resets_at && e.secondary.used_percent<week.used_percent)))e.secondary=week;
+        }
+        latest=e.timestamp;live=fromServer;week=e.secondary;
+        pending=e.primary.resets_at;
+        used=(long)e.primary.used_percent;
+        percent=T("  ·  已用 "," · Used ")+used+"%";
+    }
+    static void Scan(){
+        // Windows may defer LastWriteTime updates until the writer closes the handle.
+        // Compare lengths as well; sort by event timestamp, never by filesystem time.
+        var dir=new DirectoryInfo(Path.Combine(home,"sessions"));
+        if(!dir.Exists)return;
+        if(seen.Count>2048)seen.Clear();
+        Entry newest=null;
+        foreach(var f in dir.EnumerateFiles("*.jsonl",SearchOption.AllDirectories)){
+            if(f.LastWriteTimeUtc<DateTime.UtcNow.AddDays(-7) && !seen.ContainsKey(f.FullName))continue;
+            try{
+                Stamp last;
+                long length=f.Length,ticks=f.LastWriteTimeUtc.Ticks;
+                if(seen.TryGetValue(f.FullName,out last) && last.size==length && last.ticks==ticks)continue;
                 var e=ReadLast(f);
-                if(e!=null){lastPath=f.FullName;lastLength=f.Length;lastWrite=f.LastWriteTimeUtc.Ticks;}
-                if(e==null || e.timestamp<=latest) continue;
-                latest=e.timestamp;
-                var w=e.primary;
-                var weekly=e.secondary;
-                week=weekly!=null && weekly.window_minutes==10080?weekly:null;
-                pending=w.resets_at;
-                used=(long)w.used_percent;
-                percent=T("  ·  已用 "," · Used ")+w.used_percent+"%";
-            } catch(IOException) {} catch(UnauthorizedAccessException) {}
+                seen[f.FullName]=new Stamp{size=length,ticks=ticks};
+                if(e!=null && e.timestamp>latest && e.timestamp<=DateTimeOffset.UtcNow.AddSeconds(2) && (newest==null || newest.timestamp<e.timestamp))newest=e;
+            }catch(IOException){}catch(UnauthorizedAccessException){}
+        }
+        if(newest!=null)ApplyEntry(newest,false);
+    }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr process,int flags,StringBuilder path,ref int length);
+    static string FindCodex(){
+        string root=Environment.GetEnvironmentVariable("ProgramW6432")??Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string found=null;
+        foreach(var proc in System.Diagnostics.Process.GetProcessesByName("codex"))using(proc){
+            try{
+                int size=2048;var path=new StringBuilder(size);
+                if(!QueryFullProcessImageName(proc.Handle,0,path,ref size))continue;
+                string exe=path.ToString();
+                if(exe.StartsWith(Path.Combine(root,@"WindowsApps\OpenAI.Codex_"),StringComparison.OrdinalIgnoreCase)
+                   && exe.EndsWith(@"\app\resources\codex.exe",StringComparison.OrdinalIgnoreCase))found=exe;
+            }catch(Exception){}
+        }
+        return found;
+    }
+    static Entry QueryLimits(){
+        string exe=FindCodex();
+        if(exe==null)return null;
+        var psi=new System.Diagnostics.ProcessStartInfo(exe,"app-server --listen stdio://"){
+            UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
+            RedirectStandardError=true,WorkingDirectory=folder,StandardOutputEncoding=Encoding.UTF8};
+        using(var p=System.Diagnostics.Process.Start(psi)){
+            try{
+                p.BeginErrorReadLine();
+                p.StandardInput.AutoFlush=true;
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.0.0\"}}}");
+                var watch=System.Diagnostics.Stopwatch.StartNew();
+                for(int i=0;i<32;i++){
+                    var task=p.StandardOutput.ReadLineAsync();
+                    if(!task.Wait(Math.Max(1,12000-(int)watch.ElapsedMilliseconds)) || task.Result==null)return null;
+                    string data=task.Result;
+                    if(data.StartsWith("{\"id\":1,\"result\":",StringComparison.Ordinal)){
+                        p.StandardInput.WriteLine("{\"method\":\"initialized\"}");
+                        p.StandardInput.WriteLine("{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}");
+                    }else if(data.StartsWith("{\"id\":2,\"result\":",StringComparison.Ordinal)){
+                        int offset=data.IndexOf("\"rateLimits\":{",StringComparison.Ordinal);
+                        if(offset<0)return null;
+                        data=data.Substring(offset);
+                        if(Field(data,"limitId")!="codex")return null;
+                        data=data.Replace("\"usedPercent\":","\"used_percent\":").Replace("\"resetsAt\":","\"resets_at\":").Replace("\"windowDurationMins\":","\"window_minutes\":");
+                        var w=ReadWindow(data,"primary",300);
+                        if(w==null)return null;
+                        return new Entry{timestamp=DateTimeOffset.UtcNow,primary=w,secondary=ReadWindow(data,"secondary",10080)};
+                    }else if(data.Contains("\"error\":") && data.StartsWith("{\"id\":",StringComparison.Ordinal))return null;
+                }
+                return null;
+            }finally{
+                try{p.StandardInput.Close();}catch(IOException){}
+                if(!p.WaitForExit(1200))p.Kill();
+            }
         }
     }
+    static void Poll(bool force){
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if(checking || (!force && now<nextPoll))return;
+        checking=true;nextPoll=now+60;
+        if(details!=null && !details.IsDisposed)details.Invalidate();
+        var worker=new System.ComponentModel.BackgroundWorker();
+        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs args){args.Result=QueryLimits();};
+        worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs args){
+            checking=false;
+            incoming=args.Error==null?args.Result as Entry:null;
+            liveFailed=incoming==null;
+            worker.Dispose();
+            Check();
+        };
+        worker.RunWorkerAsync();
+    }
+    static bool Stale(){return latest<DateTimeOffset.UtcNow.AddMinutes(-3);}
     class Notice:Form {protected override bool ShowWithoutActivation {get{return true;}}}
+    static long snoozeUntil, snoozeOrigin;
     static void ShowNotice(long time,bool test,bool early=false) {
+        bool alarm=Musical() && !early;
+        if(!test && snoozeUntil!=0){snoozeUntil=0;SaveState();}
         if(popup!=null && !popup.IsDisposed) popup.Close();
         popup=new Notice {Text=test?T("Codex 提醒预览","Codex reminder preview"):T("Codex 用量提醒","Codex usage reminder"),TopMost=true,ShowInTaskbar=false,
             FormBorderStyle=FormBorderStyle.FixedToolWindow,StartPosition=FormStartPosition.Manual,
@@ -133,25 +232,68 @@ class Reminder {
         popup.Controls.Add(new Label {Text=(test?T("示例","Preview"):early?T("检测时间","Detected"):T("预计重置","Expected"))+"   "+Local(time)+T("   ·   以 Codex 显示为准","  ·  Check Codex"),AutoSize=true,Location=new Point(19,78)});
         popup.Controls.Add(new Label {Text=test?T("这是试听示例，当前额度没有变化。","Preview only. Your usage is unchanged."):T("可以继续使用 Codex 了。","You can try using Codex again."),AutoSize=true,Location=new Point(19,49),ForeColor=Color.FromArgb(34,45,53)});
         var ok=new Button {Text=T("知道了","Got it"),Location=new Point(266,108),Size=new Size(94,32)};
+        popup.FormClosed+=delegate {StopAlert();};
+        if(alarm){
+            ok.Text=T("停止","Stop");
+
+            if(!test){
+                var later=new Button {Text=T("5 分钟后再响","Snooze 5 min"),Location=new Point(116,108),Size=new Size(142,32)};
+                later.Click+=delegate {
+                    snoozeUntil=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;
+                    snoozeOrigin=time;SaveState();
+                    popup.Close();
+                };
+                popup.Controls.Add(later);
+            }
+        }
         ok.Click+=delegate {popup.Close();};
         popup.Controls.Add(ok);
         var area=Screen.PrimaryScreen.WorkingArea;
         popup.Location=new Point(area.Right-popup.Width-16,area.Bottom-popup.Height-16);
         popup.Show();
-        if(!early)Ring();
+        if(!early){
+            Ring(alarm && !test);
+            if(toneIndex==6 && !test)RepeatUntilClosed(popup);
+        }
     }
-    static bool Due(long now,long t,long last) {return t>last && now>=t;}
+    static bool Due(long now,long t,long last) {return t>0 && t>last && now>=t;}
+    static long Number(string[] parts,int index,long min,long max,long fallback=0){
+        long n;return index<parts.Length && long.TryParse(parts[index],out n) && n>=min && n<=max?n:fallback;
+    }
+    static void LoadState(){
+        try{
+            if(!File.Exists(state))return;
+            var parts=File.ReadAllText(state).Split(' ');
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            pending=Number(parts,0,0,now+18120);
+            sent=Number(parts,1,0,now);
+            used=Number(parts,2,0,100,-1);
+            snoozeUntil=Number(parts,3,0,now+300);
+            snoozeOrigin=Number(parts,4,0,now);
+            if(snoozeOrigin==0)snoozeUntil=0;
+            if(used<0)pending=0;
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    static void SaveState(){
+        try{
+            string tmp=state+".tmp";
+            File.WriteAllText(tmp,pending+" "+sent+" "+used+" "+snoozeUntil+" "+snoozeOrigin);
+            if(File.Exists(state))File.Replace(tmp,state,null);else File.Move(tmp,state);
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
     static void Check() {
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long old=pending, previous=sent, before=used;
         bool failed=false;
         try {Scan();} catch(Exception) {failed=true;}
+        if(incoming!=null){ApplyEntry(incoming,true);incoming=null;failed=false;}
+        if(live && !Stale())failed=false;
         long due=Due(now,pending,sent)?pending:(Due(now,old,sent)?old:0);
-        if(due>0){ShowNotice(due,false);sent=due;}
+        if(due>0){ShowNotice(due,false);sent=due;nextPoll=0;}
         if(!failed && Early(now,old,pending,before,used)) ShowNotice(now,false,true);
         if(old!=pending || before!=used || previous!=sent || !File.Exists(state))
-            try {File.WriteAllText(state,pending+" "+sent+" "+used);} catch(IOException) {}
-        status.Text=pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
+            SaveState();
+        status.Text=!Stale() && pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
         unavailable=failed; UpdatePanel(); if(details!=null && !details.IsDisposed)details.Invalidate(); if(failed) status.Text+=T("（日志不可用）"," (logs unavailable)");
         string summary=T("Codex 五小时额度\n","Codex 5h\n")+status.Text;
         tray.Text=summary.Length>63?summary.Substring(0,63):summary;
@@ -184,7 +326,7 @@ class Reminder {
                 int y=20+i*104;
                 long end=i==0?pending:week==null?0:week.resets_at;
                 double amount=i==0?used:week==null?-1:week.used_percent;
-                bool valid=end>now && amount>=0 && amount<=100;
+                bool valid=end>now && amount>=0 && amount<=100 && !Stale();
                 var color=i==0?Color.FromArgb(129,234,198):Color.FromArgb(169,188,255);
                 using(var bright=new SolidBrush(color))
                 using(var track=new Pen(Color.FromArgb(57,60,71),6))
@@ -197,16 +339,16 @@ class Reminder {
                     if(valid){
                         g.DrawString(T("已用 ","Used ")+amount.ToString("0.#")+"%",small,muted,20,y+52);
                         g.DrawString(T("预计重置  ","Reset  ")+Local(end),small,muted,340,y+52,right);
-                    }else g.DrawString(end>0?T("已到预计重置时间，等待新记录","Reset time reached. Waiting for new usage data."):T("暂无用量记录","No usage data yet"),small,muted,20,y+52);
+                    }else g.DrawString(Stale()?T("数据已过期，请右键立即刷新","Stale data. Right-click to refresh."):end>0?T("已到预计重置时间，等待新记录","Reset time reached. Waiting for new usage data."):T("暂无用量记录","No usage data yet"),small,muted,20,y+52);
                 }
             }
             g.DrawLine(rule,22,106,338,106);g.DrawLine(rule,22,215,338,215);
-            g.DrawString(unavailable?T("读取失败，正在重试","Read failed. Retrying…"):latest.ToUnixTimeSeconds()>0?T("本机记录  ","Local data  ")+latest.LocalDateTime.ToString("MM/dd HH:mm:ss",CultureInfo.InvariantCulture):T("等待本机记录","Waiting for local data"),small,muted,20,231);
-            g.DrawString(T("每 15 秒检查","Checks every 15s"),small,muted,340,231,right);
+            g.DrawString(unavailable?T("读取失败，正在重试","Read failed. Retrying…"):latest.ToUnixTimeSeconds()>0?(live?T("在线  ","Online  "):T("本机  ","Local  "))+latest.LocalDateTime.ToString("MM/dd HH:mm:ss",CultureInfo.InvariantCulture):T("等待本机记录","Waiting for local data"),small,muted,20,231);
+            g.DrawString(checking?T("查询中…","Checking…"):liveFailed?T("在线查询失败","Offline"):T("自动更新","Auto refresh"),small,muted,340,231,right);
         }
     }
     static void OpenDetails(){
-        Check();
+        Check();Poll(true);
         if(details==null || details.IsDisposed)details=new UsageView();
         details.Show();details.WindowState=FormWindowState.Normal;details.Activate();
     }
@@ -272,26 +414,193 @@ class Reminder {
             }
         }
     }
-    static byte[] Chimes() {
-        const int rate=24000, n=rate*3/2;
+    static byte[] Chimes(int tone=0) {
+        const int rate=24000;
+        int cycle=tone==6?rate:rate/2,n=cycle*3;
         using(var m=new MemoryStream())using(var w=new BinaryWriter(m)){
             w.Write(Encoding.ASCII.GetBytes("RIFF"));w.Write(36+n*2);
             w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));w.Write(16);w.Write((short)1);w.Write((short)1);
             w.Write(rate);w.Write(rate*2);w.Write((short)2);w.Write((short)16);
             w.Write(Encoding.ASCII.GetBytes("data"));w.Write(n*2);
             for(int i=0;i<n;i++){
-                double t=(i%(rate/2))/(double)rate;
+                double t=(i%cycle)/(double)rate;
+                if(tone==6){
+                    double env=Math.Max(0,Math.Min(1,Math.Min(t/.025,(.72-t)/.09)));
+                    double phase=2*Math.PI*(740*t+420*t*t);
+                    double signal=.76*Math.Sin(phase)+.18*Math.Sin(2*phase)+.06*Math.Sin(3*phase);
+                    w.Write((short)(27800*env*signal));
+                    continue;
+                }
                 double v=t>=.32?0:Math.Min(1,t*160)*Math.Exp(-8*t)*Math.Min(1,(.32-t)*60);
-                w.Write((short)(15000*v*Math.Sin(2*Math.PI*880*t)));
+                double a=2*Math.PI*t;
+                double x=Math.Sin(880*a);
+                if(tone==1)x=Math.Sin(a*530-9*Math.Exp(-36*t))*Math.Exp(-3*t);
+                if(tone==2)x=(Math.Sin(620*a)+.58*Math.Sin(997*a)+.24*Math.Sin(1690*a))*Math.Exp(-22*t);
+                if(tone==3)x=.70*Math.Sin(1230*a)+.28*Math.Sin(2608*a)*Math.Exp(-5*t)+.18*Math.Sin(3912*a)*Math.Exp(-9*t);
+                w.Write((short)(15000*v*x));
             }
             return m.ToArray();
         }
     }
-    static void Ring(){
+    static readonly string soundFile=Path.Combine(folder,"sound.txt");
+    static readonly string[] sounds={T("经典提示","Classic"),T("柔和水滴","Water drop"),T("木鱼","Wood block"),T("玻璃铃","Glass bell"),T("自定义","Custom"),T("静音（仅弹窗）","Silent (popup only)"),T("醒目提醒","Attention"),T("晨光闹钟","Morning light"),T("卡农 · 轻柔","Canon · Soft"),T("卡农 · 摇滚","Canon · Rock"),T("致爱丽丝","Für Elise")};
+    static readonly string[] music={"Morning.wav","Canon.wav","CanonRock.wav","Elise.wav"};
+    static volatile bool customPlaying;
+    static bool Musical(){return toneIndex>=7 || toneIndex==4;}
+    static int toneIndex;
+    static string custom="";
+    static int generation;
+    static readonly object audioLock=new object();
+    [System.Runtime.InteropServices.DllImport("winmm.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int mciSendString(string command,StringBuilder reply,int capacity,IntPtr callback);
+    static bool Mci(string command){return mciSendString(command,null,0,IntPtr.Zero)==0;}
+    static bool CustomAudio(string path,bool play,int ticket,bool loop=false){
+        if(string.IsNullOrEmpty(path) || path.Contains("\"") || !Path.IsPathRooted(path) || path.StartsWith(@"\\") || !File.Exists(path))return false;
+        string ext=Path.GetExtension(path).ToLowerInvariant();
+        if(ext!=".wav" && ext!=".mp3")return false;
+        string alias="rem"+Guid.NewGuid().ToString("N").Substring(0,10);
+        string type=ext==".wav"?"waveaudio":"mpegvideo";
+        if(!Mci("open \""+path+"\" type "+type+" alias "+alias))return false;
+        try{
+            var output=new StringBuilder(64);
+            int ms;
+            if(!Mci("set "+alias+" time format milliseconds") ||
+               mciSendString("status "+alias+" length",output,64,IntPtr.Zero)!=0 ||
+               !int.TryParse(output.ToString(),out ms) || ms<1)return false;
+            if(!play)return true;
+            customPlaying=true;
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            try{
+                do{
+                    if(ticket!=generation)return true;
+                    if(!Mci("play "+alias+" from 0"))return false;
+                    do{
+                        System.Threading.Thread.Sleep(100);
+                        if(ticket!=generation || watch.ElapsedMilliseconds>=(loop?300000:12000))return true;
+                        output.Clear();
+                        if(mciSendString("status "+alias+" mode",output,64,IntPtr.Zero)!=0)return false;
+                    }while(output.ToString()!="stopped");
+                }while(loop);
+                return true;
+            }finally{customPlaying=false;Mci("stop "+alias);}
+        }finally{Mci("close "+alias);}
+    }
+    static Timer repeatTimer;
+    static volatile System.Media.SoundPlayer activeAlert;
+    static void StopAlert(){
+        if(repeatTimer!=null){repeatTimer.Stop();repeatTimer.Dispose();repeatTimer=null;}
+        System.Threading.Interlocked.Increment(ref generation);
+        var playing=activeAlert;
+        if(playing!=null)try{playing.Stop();}catch(ObjectDisposedException){}
+    }
+    static void RepeatUntilClosed(Form notice){
+        int groups=1;
+        repeatTimer=new Timer{Interval=15000};
+        repeatTimer.Tick+=delegate {
+            if(notice.IsDisposed || !notice.Visible || toneIndex!=6){StopAlert();return;}
+            Ring();
+            if(++groups==3)repeatTimer.Stop();
+        };
+
+        repeatTimer.Start();
+    }
+    static void Ring(bool loop=false){
+        int ticket=System.Threading.Interlocked.Increment(ref generation);
+        int selected=toneIndex;string path=custom;
+        if(selected==5)return;
         System.Threading.ThreadPool.QueueUserWorkItem(delegate {
-            try {using(var stream=new MemoryStream(Chimes()))using(var player=new System.Media.SoundPlayer(stream))player.PlaySync();}
-            catch(Exception){for(int i=0;i<3;i++){System.Media.SystemSounds.Asterisk.Play();System.Threading.Thread.Sleep(1000);}}
+            lock(audioLock){
+                if(ticket!=generation)return;
+                try{
+                    if(selected>=7){
+                        using(var stream=typeof(Reminder).Assembly.GetManifestResourceStream(music[selected-7]))
+                        using(var player=new System.Media.SoundPlayer(stream)){
+                            player.Load();
+                            activeAlert=player;
+                            try{
+                                if(ticket!=generation)return;
+                                if(loop)player.PlayLooping();else player.Play();
+                                int ms=loop?300000:12000;
+                                for(int j=0;j<ms && generation==ticket;j+=100)System.Threading.Thread.Sleep(100);
+                                player.Stop();
+                            }finally{activeAlert=null;}
+                        }
+                        return;
+                    }
+                    if(selected==4 && CustomAudio(path,true,ticket,loop))return;
+                    using(var stream=new MemoryStream(Chimes(selected)))
+                    using(var player=new System.Media.SoundPlayer(stream)){
+                        activeAlert=player;
+                        try{if(ticket==generation){player.Play();for(int j=0;j<(selected==6?3000:1500) && ticket==generation;j+=50)System.Threading.Thread.Sleep(50);player.Stop();}}finally{activeAlert=null;}
+                    }
+                }catch(Exception){
+                    for(int i=0;i<3 && ticket==generation;i++){System.Media.SystemSounds.Asterisk.Play();System.Threading.Thread.Sleep(1000);}
+                }
+            }
         });
+    }
+    static void LoadSound(){
+        toneIndex=7;custom="";
+        try{
+            if(!File.Exists(soundFile))return;
+            string[] lines=File.ReadAllLines(soundFile);int num;
+            if(lines.Length>1 && lines[1].IndexOfAny(Path.GetInvalidPathChars())<0)custom=lines[1];
+            if(lines.Length>0 && int.TryParse(lines[0],out num) && num>=0 && num<sounds.Length)toneIndex=num;
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    static void SelectSound(int index,string path){
+        try{
+            File.WriteAllLines(soundFile,new string[]{index.ToString(),path});
+            snoozeUntil=0;SaveState();StopAlert();toneIndex=index;custom=path;Ring();
+        }catch(Exception){MessageBox.Show(T("无法保存声音设置。","Could not save sound settings."));}
+    }
+    static void ChooseFile(){
+        using(var d=new OpenFileDialog()){
+            d.Title=T("导入闹铃 · WAV 或 MP3","Import alarm · WAV or MP3");
+            d.Filter=T("音频文件","Audio files")+" (*.wav;*.mp3)|*.wav;*.mp3";
+            d.RestoreDirectory=true;
+            if(d.ShowDialog()!=DialogResult.OK)return;
+            if(!CustomAudio(d.FileName,false,0)){
+                MessageBox.Show(T("无法打开这段音频，请选用本地 PCM WAV 或 MP3 文件。","Cannot open this audio. Choose a local PCM WAV or MP3 file."));return;
+            }
+            SelectSound(4,d.FileName);
+        }
+    }
+    static void AddSoundMenu(ContextMenuStrip menu){
+        LoadSound();
+        var root=new ToolStripMenuItem();
+        var options=new ToolStripMenuItem[sounds.Length];
+        var classics=new ToolStripMenuItem(T("古典与改编","Classical & arrangements"));
+        for(int i=0;i<sounds.Length;i++){
+            int id=i;
+            var item=new ToolStripMenuItem(sounds[i]);
+            item.Click+=delegate {if(id==4 && !File.Exists(custom))ChooseFile();else SelectSound(id,custom);};
+            options[i]=item;
+            if(i==4)root.DropDownItems.Add(new ToolStripSeparator());
+            if(i>=8)classics.DropDownItems.Add(item);
+            else if(i>=6)root.DropDownItems.Insert(0,item);
+            else root.DropDownItems.Add(item);
+            if(i==4)root.DropDownItems.Add(T("导入本地闹铃…","Import local alarm…"),null,delegate{ChooseFile();});
+        }
+        root.DropDownItems.Add(new ToolStripSeparator());
+        root.DropDownItems.Insert(1,classics);
+        var preview=root.DropDownItems.Add(T("试听当前声音（三声）","Preview three chimes"),null,delegate{Ring();});
+        var stop=root.DropDownItems.Add(T("停止播放","Stop playback"),null,delegate {StopAlert();});
+        menu.Items.Add(root);
+        var cancel=menu.Items.Add(T("取消稍后提醒","Cancel snooze"),null,delegate {snoozeUntil=0;SaveState();});
+        menu.Opening+=delegate {
+            bool missing=toneIndex==4 && !File.Exists(custom);
+            root.Text=T("提醒声音  ·  ","Alert sound  ·  ")+(missing?T("文件缺失，使用经典提示","Missing file, using Classic"):sounds[toneIndex]);
+            for(int i=0;i<options.Length;i++)options[i].Checked=toneIndex==i;
+            options[4].Visible=!string.IsNullOrEmpty(custom);
+            options[4].Text=sounds[4]+"  "+Path.GetFileName(custom).Replace("&","&&");
+            options[6].Text=T("醒目提醒（间隔 15 秒，最多 3 轮）","Attention (15s apart, up to 3 rounds)");
+            options[7].Text=T("晨光闹钟 · 渐响","Morning light · Fade in");
+            preview.Text=Musical()?T("试听闹铃（最多 12 秒）","Preview alarm (up to 12s)"):T("试听当前声音（三声）","Preview three chimes");
+            stop.Visible=activeAlert!=null || customPlaying;
+            cancel.Visible=snoozeUntil>0;
+            preview.Enabled=toneIndex!=5;
+        };
     }
     static string position=Path.Combine(folder,"position.txt");
     static void Drag(Control c){
@@ -310,7 +619,7 @@ class Reminder {
     static void UpdatePanel(){
         if(panel==null)return;
         long left=pending-DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        bool active=left>0 && used>=0;
+        bool active=left>0 && used>=0 && !Stale();
         int next=active?(int)Math.Max(0,Math.Min(100,100-used)):-1;
         if(next==balance && clockText!="" && left>=60 && clockText==cachedClock && pending==cachedEnd && (left+59)/60==cachedMinute && unavailable==cachedFail)return;
         string time=active?(left<60?left+"s":TimeSpan.FromMinutes(Math.Ceiling(left/60.0)).ToString(@"h\:mm")):"-:--";
@@ -343,6 +652,40 @@ class Reminder {
         }
         UpdatePanel();((Badge)panel).PaintLayer();panel.Show();panel.BringToFront();
     }
+    // Standalone offline tests use isolated state and never play an alarm.
+    static int SelfTest(){
+        string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());
+        Directory.CreateDirectory(tmp);state=Path.Combine(tmp,"test.txt");
+        try{
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            pending=now+4500;sent=now-10;used=100;snoozeOrigin=sent;snoozeUntil=now+300;
+            SaveState();pending=sent=used=snoozeOrigin=snoozeUntil=0;LoadState();
+            if(pending!=now+4500 || used!=100 || snoozeUntil!=now+300 || snoozeOrigin!=now-10)return 11;
+            snoozeUntil=0;SaveState();LoadState();if(snoozeUntil!=0)return 12;
+            File.WriteAllText(state,"99999999999999 -2 102 -5 broken");
+            LoadState();if(pending!=0 || sent!=0 || used!=-1 || snoozeUntil!=0)return 13;
+            if(Due(now,now+1,0) || !Due(now,now,0) || Due(now,now,now) || Due(now,0,0))return 14;
+            if(!Early(now,now+500,now+18000,98,1) || Early(now,now+500,now+501,98,1))return 15;
+            foreach(int n in new int[]{0,100}){
+                string sample="{\"primary\":{\"window_minutes\":300,\"used_percent\":"+n+",\"resets_at\":"+(now+1800)+"}}";
+                var item=ReadWindow(sample,"primary",300);
+                if(item==null || item.used_percent!=n || ReadWindow(sample,"primary",10080)!=null)return 16;
+            }
+            if(ReadWindow("{\"primary\":null}","primary",300)!=null)return 17;
+            foreach(int n in new int[]{0,1,2,3,6}){
+                var b=Chimes(n);int bursts=0;bool on=false;
+                for(int p=44;p<b.Length;p+=480){
+                    bool loud=false;
+                    for(int j=p;j<p+480;j+=2)if(Math.Abs((int)BitConverter.ToInt16(b,j))>100)loud=true;
+                    if(loud && !on)bursts++;on=loud;
+                }
+                if(bursts!=3)return 18;
+            }
+            return 0;
+        }finally{
+            File.Delete(state);File.Delete(state+".tmp");Directory.Delete(tmp);
+        }
+    }
     [STAThread] static int Main(string[] args) {
         SetProcessDPIAware();
         if(args.Contains("--preview")){
@@ -356,12 +699,52 @@ class Reminder {
             using(var big=Render(336,90)){big.Save("detail.png");}
             return 0;
         }
-        if(args.Contains("--wav")){File.WriteAllBytes("sample.wav",Chimes());return 0;}
+        if(args.Contains("--alarm-test")){
+            for(int selected=7;selected<sounds.Length;selected++)
+            using(var stream=typeof(Reminder).Assembly.GetManifestResourceStream(music[selected-7]))
+            using(var player=new System.Media.SoundPlayer(stream)){
+                player.Load();Console.WriteLine("Embedded WAV bytes: "+stream.Length);
+                if(stream.Length<500000)return 1;
+            }
+            return 0;
+        }
+        if(args.Contains("--wav")){File.WriteAllBytes("sample.wav",Chimes(args.Contains("--attention")?6:0));return 0;}
         if(args.Contains("--details-preview")){
             if(args.Length==2)chinese=CultureInfo.GetCultureInfo(args[1]).TwoLetterISOLanguageName=="zh";
             Scan();
             using(var bmp=new Bitmap(360,266))using(var g=Graphics.FromImage(bmp)){DrawDetails(g,1);bmp.Save("details.png");}
             return 0;
+        }
+        if(args.Contains("--self-test"))return SelfTest();
+        if(args.Contains("--regress")){
+            string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());
+            home=tmp;
+            string path=Path.Combine(tmp,"sessions","test.jsonl");Directory.CreateDirectory(Path.GetDirectoryName(path));
+            try{
+                DateTime stamp=DateTime.UtcNow.AddHours(-2);
+                string row="{\"timestamp\":\"TIME\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":81,\"window_minutes\":300,\"resets_at\":1798344310}}}}\n";
+                pending=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+1200;long preserved=pending;
+                File.WriteAllText(path,row.Replace("TIME",DateTime.UtcNow.AddMinutes(-10).ToString("o")));File.SetLastWriteTimeUtc(path,stamp);
+                Scan();if(!Stale() || pending!=preserved)return 3;
+                File.AppendAllText(path,row.Replace("TIME",DateTime.UtcNow.ToString("o")).Replace(":81,",":6,").Replace("1798344310","1798353559"));File.SetLastWriteTimeUtc(path,stamp);
+                Scan();if(used!=6 || pending!=1798353559 || Stale())return 4;
+                Scan();if(used!=6)return 5;
+                var auth=new Entry{timestamp=DateTimeOffset.UtcNow,primary=new Window{used_percent=10,resets_at=pending}};
+                ApplyEntry(auth,true);
+                ApplyEntry(new Entry{timestamp=auth.timestamp.AddSeconds(1),primary=new Window{used_percent=9,resets_at=pending}},false);
+                if(used!=10)return 6;
+                ApplyEntry(new Entry{timestamp=auth.timestamp.AddSeconds(2),primary=new Window{used_percent=11,resets_at=pending}},false);
+                if(used!=11)return 7;
+                Console.WriteLine("PASS: delayed 9% rejected after 10%, 11% accepted.");
+                Console.WriteLine("PASS: fixed file timestamp, changed length, stale data suppression, 81 -> 6, reset updated.");return 0;
+            }finally{File.Delete(path);Directory.Delete(Path.GetDirectoryName(path));Directory.Delete(tmp);}
+        }
+        if(args.Contains("--live-check")){
+            Directory.CreateDirectory(folder);
+            var result=QueryLimits();
+            if(result==null)return 2;
+            ApplyEntry(result,true);
+            Console.WriteLine("Live: "+used+"% "+pending+" weekly "+(week==null?"n/a":week.used_percent+"%"));return 0;
         }
         if(args.Contains("--check")) {
             Scan();
@@ -373,40 +756,40 @@ class Reminder {
         using(var mutex=new System.Threading.Mutex(true,@"Local\CodexResetReminder",out first)) {
             if(!first){wake.Set();return 0;}
             Directory.CreateDirectory(folder);
-            if(File.Exists(state)) {
-                var parts=File.ReadAllText(state).Split(' ');
-                if(parts.Length>=2){long.TryParse(parts[0],out pending);long.TryParse(parts[1],out sent);if(parts.Length>2)long.TryParse(parts[2],out used);}
-            }
+            LoadState();
             Application.EnableVisualStyles();
             var menu=new ContextMenuStrip();
             status=new ToolStripMenuItem(T("读取中","Loading…")){Enabled=false};
             menu.Items.Add(status);
+            menu.Items.Add(T("立即刷新","Refresh now"),null,delegate {Poll(true);Check();});
             menu.Items.Add(T("用量详情","Usage details"),null,delegate {OpenDetails();});
             var show=menu.Items.Add(T("显示悬浮窗","Show widget"),null,delegate {OpenPanel();});
             var hide=menu.Items.Add(T("隐藏悬浮窗","Hide widget"),null,delegate {if(panel!=null)panel.Hide();});
             menu.Opening+=delegate {hide.Visible=panel!=null && panel.Visible;show.Visible=panel==null || !panel.Visible;};
-            menu.Items.Add(T("试听三声","Play three chimes"),null,delegate {Ring();});
+            AddSoundMenu(menu);
             menu.Items.Add(T("预览提醒","Preview reminder"),null,delegate {ShowNotice(DateTimeOffset.Now.ToUnixTimeSeconds(),true);});
             startup=new ToolStripMenuItem(T("登录时启动","Start at sign-in"));
-            using(var key=Registry.CurrentUser.CreateSubKey(run)) startup.Checked=key.GetValue(name)!=null;
+            using(var key=Registry.CurrentUser.OpenSubKey(run)) startup.Checked=key!=null && key.GetValue(name)!=null;
             startup.Click+=delegate {
-                using(var key=Registry.CurrentUser.CreateSubKey(run)) {
+                try{using(var key=Registry.CurrentUser.CreateSubKey(run)) {
                     if(startup.Checked)key.DeleteValue(name,false);
                     else key.SetValue(name,"\""+Application.ExecutablePath+"\" --tray");
                     startup.Checked=!startup.Checked;
-                }
+                }}catch(Exception){MessageBox.Show(T("无法修改登录启动设置。","Could not update sign-in settings."));}
             };
             menu.Items.Add(startup);
             menu.Items.Add(T("退出","Exit"),null,delegate {Application.Exit();});
             using(tray=new NotifyIcon {Icon=SystemIcons.Information,ContextMenuStrip=menu,Visible=true})
-            using(var timer=new Timer {Interval=15000}) {
+            using(var timer=new Timer {Interval=5000}) {
                 Check();
-                timer.Tick+=delegate {Check();};
+                timer.Tick+=delegate {Check();Poll(false);};
                 timer.Start();
                 tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)OpenPanel();};
                 var pulse=new Timer {Interval=750};
                 bool initial=!args.Contains("--tray");
                 pulse.Tick+=delegate {
+                    if(snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false);
+                    if(nextPoll==0)Poll(true);
                     if(initial || wake.WaitOne(0)){initial=false; OpenPanel();if(args.Contains("--details") && details==null)OpenDetails();}
                     if(Due(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),pending,sent))Check();
                     else if(panel!=null && panel.Visible)UpdatePanel();
