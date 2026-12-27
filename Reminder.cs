@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.2.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.0.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.2.0\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.0\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -880,7 +880,7 @@ class Reminder {
             File.Delete(accountFile);File.Delete(state);File.Delete(state+".tmp");Directory.Delete(tmp);
         }
     }
-    // Update checks use only public GitHub metadata. Never fetch or run an installer.
+    // Background checks read metadata only. Only the Update now button starts a download.
     const string repoPath="CiChen0929/CodexResetReminder";
     static readonly Version currentVersion=typeof(Reminder).Assembly.GetName().Version;
     static string updateFile=Path.Combine(folder,"updates.txt");
@@ -893,6 +893,7 @@ class Reminder {
     static Form updateDialog;
     [System.Runtime.Serialization.DataContract]
     class ReleaseInfo {
+        [System.Runtime.Serialization.DataMember] public ReleaseAsset[] assets {get;set;}
         [System.Runtime.Serialization.DataMember(IsRequired=true)] public string tag_name;
         [System.Runtime.Serialization.DataMember(IsRequired=true)] public bool draft;
         [System.Runtime.Serialization.DataMember(IsRequired=true)] public bool prerelease;
@@ -922,6 +923,165 @@ class Reminder {
             if(response.StatusCode!=System.Net.HttpStatusCode.OK)throw new InvalidDataException();
             using(var stream=response.GetResponseStream())return ReadRelease(stream);
         }
+    }
+    [System.Runtime.Serialization.DataContract]
+    class ReleaseAsset {
+        [System.Runtime.Serialization.DataMember] public string name {get;set;}
+        [System.Runtime.Serialization.DataMember] public string digest {get;set;}
+        [System.Runtime.Serialization.DataMember] public long size {get;set;}
+        [System.Runtime.Serialization.DataMember] public string browser_download_url {get;set;}
+    }
+    const string assetName="CodexResetReminder.exe";
+    const string stagePrefix=".codex-update-";
+    static string AssetUrl(string tag){
+        return "https://github.com/"+repoPath+"/releases/download/"+tag+"/"+assetName;
+    }
+    static ReleaseAsset GetAsset(ReleaseInfo info){
+        if(info.VersionNumber()==null || info.assets==null)return null;
+        return info.assets.FirstOrDefault(a=>a!=null && a.name==assetName && a.size>0 && a.size<=64*1024*1024 &&
+            a.browser_download_url==AssetUrl(info.tag_name) && System.Text.RegularExpressions.Regex.IsMatch(a.digest??"",@"\Asha256:[a-fA-F0-9]{64}\z"));
+    }
+    static string FileDigest(string path){
+        using(var stream=File.OpenRead(path))
+        using(var sha=System.Security.Cryptography.SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
+    }
+    static void VerifyPackage(string path,Version expected,string hash){
+        if(expected==null || !String.Equals(FileDigest(path),hash,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException();
+        var assembly=System.Reflection.AssemblyName.GetAssemblyName(path);
+        if(assembly.Name!="CodexResetReminder" || assembly.Version!=expected)throw new InvalidDataException();
+    }
+    static bool AssetHost(Uri url){
+        return url.Scheme=="https" && url.IsDefaultPort && url.UserInfo=="" &&
+            (url.Host=="github.com" || url.Host=="release-assets.githubusercontent.com" || url.Host=="objects.githubusercontent.com");
+    }
+    static void DownloadRelease(ReleaseInfo info,string file,System.ComponentModel.BackgroundWorker worker){
+        var asset=GetAsset(info);
+        if(asset==null)throw new InvalidDataException();
+        var url=new Uri(asset.browser_download_url);
+        for(int n=0;n<5 && AssetHost(url);n++){
+            var req=(System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.UserAgent="CodexResetReminder/"+currentVersion.ToString(3);
+            req.AllowAutoRedirect=false;req.Timeout=15000;req.ReadWriteTimeout=15000;
+            req.CachePolicy=new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using(var res=(System.Net.HttpWebResponse)req.GetResponse()){
+                if((int)res.StatusCode>=300 && (int)res.StatusCode<400){
+                    url=new Uri(url,res.Headers["Location"]);continue;
+                }
+                if(res.StatusCode!=System.Net.HttpStatusCode.OK || (res.ContentLength>=0 && res.ContentLength!=asset.size))
+                    throw new InvalidDataException();
+                using(var input=res.GetResponseStream())
+                using(var output=new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    byte[] bytes=new byte[65536];int count,prior=-1;long total=0;
+                    while((count=input.Read(bytes,0,bytes.Length))>0){
+                        if(worker!=null && worker.CancellationPending)throw new OperationCanceledException();
+                        total+=count;
+                        if(total>asset.size)throw new InvalidDataException();
+                        output.Write(bytes,0,count);
+                        int pct=(int)(100*total/asset.size);
+                        if(worker!=null && pct!=prior){worker.ReportProgress(pct);prior=pct;}
+                    }
+                    if(total!=asset.size)throw new InvalidDataException();
+                }
+                VerifyPackage(file,info.VersionNumber(),asset.digest.Substring(7));
+                return;
+            }
+        }
+        throw new InvalidDataException();
+    }
+    static string StagePath(string id){
+        Guid guid;
+        if(!Guid.TryParseExact(id,"N",out guid))throw new InvalidDataException();
+        return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath),stagePrefix+id);
+    }
+    static void CleanStage(string dir,bool success){
+        try{
+            if(!Directory.Exists(dir) || (File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0)return;
+            foreach(string f in new[]{"new.bin","helper.exe"})File.Delete(Path.Combine(dir,f));
+            if(success)File.Delete(Path.Combine(dir,"previous.bak"));
+            Directory.Delete(dir,false);
+        }catch(Exception){}
+    }
+    static System.Diagnostics.Process LaunchWidget(string exe,string args){
+        return System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe,args){
+            UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe)});
+    }
+    static string SignalName(string id){return @"Local\CodexResetUpdate-"+id;}
+    // The helper is a copy of this executable in a unique sibling directory.
+    // Derive the destination from the running parent, never from a supplied path.
+    static void StartHelper(string id,ReleaseInfo info){
+        string helper=Path.Combine(StagePath(id),"helper.exe");
+        File.Copy(Application.ExecutablePath,helper);
+        using(var parent=System.Diagnostics.Process.GetCurrentProcess())
+        using(var ready=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,SignalName(id)))
+        using(var process=LaunchWidget(helper,"--apply-update "+parent.Id+" "+id+" "+info.VersionNumber().ToString()+" "+GetAsset(info).digest.Substring(7))){
+            if(!ready.WaitOne(10000) || process.HasExited)throw new IOException();
+        }
+    }
+    static int ApplyUpdate(string[] args){
+        string dir=Path.GetDirectoryName(Application.ExecutablePath),exe=null;
+        string backup=Path.Combine(dir,"previous.bak"),package=Path.Combine(dir,"new.bin");
+        string id=args[2];bool exited=false,replaced=false;
+        try{
+            Guid guid;Version version;
+            if(!Guid.TryParseExact(id,"N",out guid) || Path.GetFileName(dir)!=stagePrefix+id ||
+               !Version.TryParse(args[3],out version) || version<=currentVersion)return 61;
+            using(var parent=System.Diagnostics.Process.GetProcessById(int.Parse(args[1])))
+            using(var ready=System.Threading.EventWaitHandle.OpenExisting(SignalName(id))){
+                exe=parent.MainModule.FileName;
+                if(!String.Equals(Path.GetDirectoryName(exe),Directory.GetParent(dir).FullName,StringComparison.OrdinalIgnoreCase) ||
+                   FileDigest(exe)!=FileDigest(Application.ExecutablePath))return 62;
+                VerifyPackage(package,version,args[4]);
+                ready.Set();
+                if(!parent.WaitForExit(30000))return 63;
+                exited=true;
+            }
+            VerifyPackage(package,version,args[4]);
+            using(var started=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,SignalName(id)+"-started")){
+                for(int attempt=0;;attempt++){
+                    try{File.Replace(package,exe,backup);replaced=true;break;}
+                    catch(IOException){if(attempt>=15 || File.Exists(backup))throw;System.Threading.Thread.Sleep(200);}
+                }
+                VerifyPackage(exe,version,args[4]);
+                using(var child=LaunchWidget(exe,"--updated "+id)){
+                    for(int i=0;i<120;i++){
+                        if(started.WaitOne(250) && !child.HasExited)return 0;
+                        if(child.HasExited)break;
+                    }
+                    if(!child.HasExited){child.Kill();child.WaitForExit(5000);}
+                }
+                throw new IOException();
+            }
+        }catch(Exception){
+            if(!exited)return 64;
+            try{
+                if(replaced || !File.Exists(exe)){
+                    if(File.Exists(exe))File.Replace(backup,exe,null);else File.Move(backup,exe);
+                }
+                if(FileDigest(exe)!=FileDigest(Application.ExecutablePath))throw new IOException();
+                using(var old=LaunchWidget(exe,"--restored "+id)){}
+            }catch(Exception){
+                MessageBox.Show(T("更新失败，请检查原程序和备份文件。\n","Update failed. Check the original program and backup.\n")+exe+"\n"+backup,"Codex Reset Reminder");
+            }
+            return 65;
+        }
+    }
+    static void ReportStartup(string[] args){
+        if(args.Length!=2 || (args[0]!="--updated" && args[0]!="--restored"))return;
+        Guid guid;if(!Guid.TryParseExact(args[1],"N",out guid))return;
+        bool success=args[0]=="--updated";
+        if(success){
+            try{using(var ready=System.Threading.EventWaitHandle.OpenExisting(SignalName(args[1])+"-started"))ready.Set();}
+            catch(Exception){return;}
+        }
+        var cleanup=new Timer{Interval=2500};
+        cleanup.Tick+=delegate{
+            cleanup.Stop();cleanup.Dispose();CleanStage(StagePath(args[1]),success);
+        };
+        cleanup.Start();
+        tray.ShowBalloonTip(5000,"Codex Reset Reminder",success?T("已更新至 v","Updated to v")+currentVersion.ToString(3):
+            T("更新未完成，已恢复原版本。","Update failed. The previous version was restored."),success?ToolTipIcon.Info:ToolTipIcon.Warning);
     }
     static long UpdateTime(){return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}
     static void LoadUpdates(){
@@ -980,15 +1140,16 @@ class Reminder {
             Text=notes.Replace("\r\n","\n").Replace("\n","\r\n"),TabStop=false};
         form.Controls.Add(body);
         var font=new Font(UiFont,12*scale,GraphicsUnit.Pixel);
-        form.Controls.Add(new Label{Text=T("前往 GitHub 查看并选择下载。程序不会自动安装更新。","Open GitHub to choose a download. Nothing installs automatically."),
-            Font=font,Bounds=rect(18,215,404,40)});
+        var message=new Label{Text=T("点击「立即更新」将下载、校验并重启悬浮窗，保留原有设置。","Update now downloads and verifies the release, then restarts the widget with your settings."),
+            Font=font,Bounds=rect(18,215,404,40)};
+        form.Controls.Add(message);
         Func<string,int,int,Button> add=(label,x,w)=>{
             var b=new Button{Text=label,Font=font,Bounds=rect(x,263,w,33),FlatStyle=FlatStyle.Flat,Cursor=Cursors.Hand};
             b.FlatAppearance.BorderColor=Tone(dark?85:215);form.Controls.Add(b);return b;
         };
         var later=add(T("稍后提醒","Later"),166,100);
         var skip=add(T("跳过此版本","Skip this version"),18,138);
-        var open=add(T("前往下载","Open GitHub"),276,142);
+        var open=add(T("立即更新","Update now"),276,142);
         open.BackColor=form.ForeColor;open.ForeColor=form.BackColor;open.FlatAppearance.BorderSize=0;
         form.CancelButton=later;form.ActiveControl=later;
         later.Click+=delegate{form.Close();};
@@ -997,11 +1158,50 @@ class Reminder {
             if(!SaveUpdates())MessageBox.Show(T("未能保存跳过设置。","Could not save your preference."));
             form.Close();
         };
+        System.ComponentModel.BackgroundWorker download=null;
+        form.FormClosing+=delegate(object sender,FormClosingEventArgs e){
+            if(download!=null && e.CloseReason==CloseReason.UserClosing){
+                download.CancelAsync();e.Cancel=true;
+                message.Text=T("正在取消…","Cancelling…");
+            }
+        };
         open.Click+=delegate{
-            try{
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/"+repoPath+"/releases/tag/"+info.tag_name){UseShellExecute=true});
-                form.Close();
-            }catch(Exception){MessageBox.Show(T("无法打开浏览器。","Could not open the browser."));}
+            if(download!=null)return;
+            if(GetAsset(info)==null || info.VersionNumber()<=currentVersion){
+                message.Text=T("此版本缺少可验证的安装文件，未更改当前版本。","No verified release file is available. Nothing changed.");return;
+            }
+            string id=Guid.NewGuid().ToString("N"),dir=StagePath(id);
+            var worker=new System.ComponentModel.BackgroundWorker{WorkerReportsProgress=true,WorkerSupportsCancellation=true};
+            download=worker;
+            open.Enabled=skip.Enabled=false;later.Text=T("取消","Cancel");
+            message.Text=T("正在连接 GitHub…","Connecting to GitHub…");
+            worker.DoWork+=delegate{
+                Directory.CreateDirectory(dir);
+                DownloadRelease(info,Path.Combine(dir,"new.bin"),worker);
+            };
+            worker.ProgressChanged+=delegate(object sender,System.ComponentModel.ProgressChangedEventArgs e){
+                if(!form.IsDisposed && !worker.CancellationPending)
+                    message.Text=e.ProgressPercentage==100?T("正在校验文件…","Verifying file…"):T("正在下载  ","Downloading  ")+e.ProgressPercentage+"%";
+            };
+            worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs e){
+                bool cancelled=worker.CancellationPending;
+                download=null;worker.Dispose();
+                if(form.IsDisposed || cancelled){CleanStage(dir,false);if(!form.IsDisposed)form.Close();return;}
+                Exception error=e.Error;
+                if(error==null){
+                    try{
+                        message.Text=T("正在更新并重启…","Updating and restarting…");message.Refresh();
+                        StartHelper(id,info);
+                    }catch(Exception ex){error=ex;}
+                    if(error==null){form.Close();Application.Exit();return;}
+                }
+                CleanStage(dir,false);
+                open.Enabled=skip.Enabled=true;later.Text=T("稍后提醒","Later");open.Text=T("重试","Retry");
+                message.Text=error is UnauthorizedAccessException?T("无法写入程序目录。请将悬浮窗移至可写目录后再试。","Move the widget to a writable folder and try again."):
+                    error is InvalidDataException?T("文件校验失败，已保留当前版本。","Verification failed. Your current version was kept."):
+                    T("更新失败，已保留当前版本。请检查网络和目录权限。","Update failed. Check your connection and folder permissions. Your version was kept.");
+            };
+            worker.RunWorkerAsync();
         };
         form.FormClosed+=delegate{updateDialog=null;};
         form.Disposed+=delegate{font.Dispose();};
@@ -1083,11 +1283,25 @@ class Reminder {
             if(OfferUpdate(newer,false) || !OfferUpdate(newer,true) || !OfferUpdate(new Version(2,0,0,0),false) || nextUpdate<=UpdateTime())return 46;
             autoUpdates=false;SaveUpdates();autoUpdates=true;LoadUpdates();
             if(autoUpdates || OfferUpdate(new Version(2,0,0,0),false) || !OfferUpdate(newer,true))return 47;
+            var exe=Application.ExecutablePath;
+            string hash=FileDigest(exe);
+            VerifyPackage(exe,currentVersion,hash);
+            try{VerifyPackage(exe,currentVersion,new string('0',64));return 51;}catch(InvalidDataException){}
+            try{VerifyPackage(exe,newer,hash);return 52;}catch(InvalidDataException){}
+            var asset=new ReleaseAsset{name=assetName,digest="sha256:"+hash,size=new FileInfo(exe).Length,
+                browser_download_url=AssetUrl("v1.10.0")};
+            var release=new ReleaseInfo{tag_name="v1.10.0",assets=new[]{asset}};
+            if(GetAsset(release)!=asset)return 53;
+            asset.digest=null;if(GetAsset(release)!=null)return 54;
+            asset.digest="sha256:"+hash;asset.browser_download_url="https://example.org/"+assetName;
+            if(GetAsset(release)!=null || AssetHost(new Uri("http://github.com/")) ||
+               AssetHost(new Uri("https://github.com.example.org/")))return 55;
             return 0;
         }finally{File.Delete(updateFile);}
     }
     [STAThread] static int Main(string[] args) {
         SetProcessDPIAware();
+        if(args.Length==5 && args[0]=="--apply-update")return ApplyUpdate(args);
         if(args.Contains("--update-test")){chinese=!args.Contains("en");return UpdateTest();}
         if(args.Contains("--update-check")){
             try{Console.WriteLine("Latest stable: "+LatestRelease().tag_name);return 0;}
@@ -1205,7 +1419,11 @@ class Reminder {
                 pulse.Tick+=delegate {
                     if(!awaitingAccount && !paused && snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false);
                     if(nextPoll==0)Poll(true);
-                    if(initial || wake.WaitOne(0)){initial=false; OpenPanel();if(args.Contains("--details") && details==null)OpenDetails();}
+                    if(initial || wake.WaitOne(0)){
+                        bool firstShow=initial;initial=false;OpenPanel();
+                        if(firstShow)ReportStartup(args);
+                        if(args.Contains("--details") && details==null)OpenDetails();
+                    }
                     if(Due(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),pending,sent))Check();
                     else if(panel!=null && panel.Visible)UpdatePanel();
                 };
