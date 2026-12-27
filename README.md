@@ -12,7 +12,9 @@ A small Windows widget for Codex. The ring shows the remaining five-hour allowan
 
 Right-click **Software updates** to check now, see the last successful check, disable automatic checks or restore a skipped version. By default, the widget checks the latest stable release on GitHub once every 24 hours while running. Failed checks retry after an hour. The request contains no Codex credentials or usage data. **Later** defers the prompt to the next daily check. Only **Update now** downloads the EXE. You can cancel during download. The widget verifies its size, SHA-256 digest from GitHub, assembly name and version, then replaces the executable and restarts with your settings. If the new process fails to confirm startup within 30 seconds, the helper attempts to restore and restart the previous version. Use a writable local folder. Releases are unsigned, so verification relies on GitHub and the repository owner. Versions before 1.3.0 require a manual upgrade.
 
-Choose Morning light, a classical arrangement, or import a local WAV or MP3. Keep the file in place. Music previews last up to 12 seconds. Real alarms play from the beginning and loop for up to five minutes. Stop or snooze for five minutes from the popup. Short chimes and silent mode are also available.
+Under **Alert sound**, adjust the alarm volume (0–100%) independently of Windows. The slider works during playback. Fade in starts at 25% of the selected volume and reaches it over 3, 5, 10 or 15 seconds. Select Off for immediate playback at the chosen level. Defaults are 100% and 5 seconds. The ramp runs once per alert, including when a short sound repeats. Previews and imports use the same settings.
+
+Choose Dawn · Variation 1 (default), Joy · Variation 7, Night · Aria, Metal pipe falling, or silent mode. You can also import a local WAV or MP3. Keep the file in place. Previews play the full audio once unless stopped. Alarms repeat only when another full play fits within five minutes. The five-minute limit still applies to long imports. Stop or snooze for five minutes from the popup. Removed presets and missing custom files fall back to Dawn. Inferred early resets also use the selected alarm. Preview and sound selection are disabled while a real reminder is open. The cancel snooze command shows the scheduled time.
 
 Chinese Windows display languages select Simplified Chinese. All others select English. Restart the widget after switching languages.
 
@@ -36,7 +38,9 @@ Run `.\build.ps1` in Windows PowerShell to produce `bin\CodexResetReminder.exe`.
 2. 先在微软商店版 Codex 登录 ChatGPT 账号。之后可以完全退出 Codex 桌面端，单独运行悬浮窗。悬停查看重置时间，拖动调整位置，双击隐藏，单击托盘图标找回。
 3. 右键打开「用量详情」查看五小时和每周额度，也可设置「提醒声音」或开启「登录时启动」。自启时默认收在托盘。
 
-在「提醒声音」中选择晨光、古典与改编，或导入本地 WAV / MP3。请保留原文件。试听最多 12 秒，正式闹铃从头播放，循环最多 5 分钟。可点击「停止」或「5 分钟后再响」。另可选择短提示音或静音。
+在「提醒声音」中拖动「闹铃音量」滑块（0–100%），播放时也能调整，不改变 Windows 或其他应用的音量。「渐响」从设定音量的 25% 开始，可选 3、5、10、15 秒或关闭。默认音量 100%，渐响 5 秒。每次提醒只渐响一次，短铃声循环时音量会继续上升。试听和导入的音频使用相同设置。
+
+「提醒声音」提供晨光 · 变奏一（默认）、雀跃 · 变奏七、静夜 · 咏叹调、钢管掉落和静音。也可导入本地 WAV 或 MP3，请保留原文件。试听完整播放一次，可随时停止。正式闹铃最多播放 5 分钟，剩余时间不够完整播放一遍时不再循环，可停止或延后 5 分钟。旧版内置铃声和缺失的自定义文件自动回退到晨光 · 变奏一。检测到用量下降且重置时间明显变化时，程序推测额度提前重置，也会使用所选提醒方式。正式提醒弹出期间暂停试听和换铃。右键菜单的「取消稍后提醒」会显示下次提醒时间。
 
 启动时按 Windows 显示语言自动匹配。中文环境显示简体中文，其他语言显示英文。修改系统显示语言后请重启程序。
 
@@ -48,4 +52,10 @@ Run `.\build.ps1` in Windows PowerShell to produce `bin\CodexResetReminder.exe`.
 
 ## Audio credits / 闹铃来源
 
-Morning light is an original instrumental generated with Sound. The other three excerpts are synthesized arrangements based on public-domain editions of [Pachelbel, Canon, Archiv für Musikwissenschaft I, 1919](https://imslp.org/wiki/Canon_and_Gigue_in_D_Major_(Pachelbel,_Johann)) and [Beethoven, Für Elise, Ludwig Nohl, Neue Briefe Beethovens, 1867](https://imslp.org/wiki/Fur_elise). The rock backing is a new arrangement. No third-party recordings are included. Re-render the classical excerpts with Python and NumPy using classical.py.
+J. S. Bach, Goldberg Variations, BWV 988. Piano by Kimiko Ishizaka, Open Goldberg Variations ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)). Edited for duration and loudness, with fades and mono MP3 conversion.
+
+- [Variation 1](https://commons.wikimedia.org/wiki/File:Kimiko_Ishizaka_-_02_-_Variatio_1_a_1_Clav.ogg)
+- [Variation 7](https://commons.wikimedia.org/wiki/File:Kimiko_Ishizaka_-_08_-_Variatio_7_a_1_ovvero_2_Clav.ogg)
+- [Aria](https://commons.wikimedia.org/wiki/File:Kimiko_Ishizaka_-_01_-_Aria.ogg)
+
+[Metal Pipe Falling on Concrete in Basement](https://freesound.org/people/RutgerMuller/sounds/104355/) by RutgerMuller ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)). Trimmed, filtered, faded and converted to mono MP3. 钢管掉落音效使用 RutgerMuller 的 CC0 实录。

@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.1.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.1.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.6.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.6.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -31,7 +31,7 @@ class Reminder {
     }
     static DateTimeOffset latest=DateTimeOffset.FromUnixTimeSeconds(0);
     static string percent="";
-    static Form popup;
+    static Notice popup;
     static string Local(long t) {return DateTimeOffset.FromUnixTimeSeconds(t).LocalDateTime.ToString("MM/dd HH:mm:ss",CultureInfo.InvariantCulture);}
     // Only inspect compact token_count events. Never decode the surrounding chat log.
     static string Field(string text,string name){
@@ -199,7 +199,7 @@ class Reminder {
     }
     static void ClearUsage(){
         live=false;latest=DateTimeOffset.FromUnixTimeSeconds(0);week=null;
-        pending=sent=snoozeUntil=snoozeOrigin=0;used=-1;percent="";accountLabel="";
+        pending=sent=snoozeUntil=snoozeOrigin=0;snoozeEarly=false;used=-1;percent="";accountLabel="";
         if(popup!=null && !popup.IsDisposed)popup.Close();
         StopAlert();
     }
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.1\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.6\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -319,43 +319,52 @@ class Reminder {
             SendMessage(Handle,0x80,new IntPtr(1),AppIcons.Large.Handle);
         }
     }
-    class Notice:WidgetForm {protected override bool ShowWithoutActivation {get{return true;}}}
+    class Notice:WidgetForm {
+        public bool Preview, Audible;
+        protected override bool ShowWithoutActivation {get{return true;}}
+    }
+    static bool RealNoticeOpen(){return popup!=null && !popup.IsDisposed && !popup.Preview;}
     static long snoozeUntil, snoozeOrigin;
+    static bool snoozeEarly;
+    static void CancelSnooze(){
+        snoozeUntil=snoozeOrigin=0;snoozeEarly=false;SaveState();
+    }
     static void ShowNotice(long time,bool test,bool early=false) {
-        bool alarm=Musical() && !early;
-        if(!test && snoozeUntil!=0){snoozeUntil=0;SaveState();}
+        if(test && RealNoticeOpen()){popup.Activate();return;}
+        if(!test && snoozeUntil!=0)CancelSnooze();
         if(popup!=null && !popup.IsDisposed) popup.Close();
-        popup=new Notice {Text=test?T("Codex 提醒预览","Codex reminder preview"):T("Codex 用量提醒","Codex usage reminder"),TopMost=true,ShowInTaskbar=false,
+        popup=BuildNotice(time,test,early);
+        var area=Screen.PrimaryScreen.WorkingArea;
+        popup.Location=new Point(area.Right-popup.Width-16,area.Bottom-popup.Height-16);
+        popup.Show();
+        if(popup.Audible)Ring(!popup.Preview);
+    }
+    static Notice BuildNotice(long time,bool test,bool early){
+        var notice=new Notice {Preview=test,Audible=toneIndex!=5,Text=test?T("Codex 提醒预览","Codex reminder preview"):T("Codex 用量提醒","Codex usage reminder"),TopMost=true,ShowInTaskbar=false,
             FormBorderStyle=FormBorderStyle.FixedToolWindow,StartPosition=FormStartPosition.Manual,
             ClientSize=new Size(380,153),BackColor=Color.White,Font=new Font(UiFont,14,GraphicsUnit.Pixel)};
-        popup.Controls.Add(new Label {Text=early?T("检测到五小时额度提前重置","Early reset detected"):T("五小时额度已到重置时间","5-hour reset time reached"),AutoSize=true,Location=new Point(18,14),
+        notice.Controls.Add(new Label {Text=early?T("检测到五小时额度提前重置","Early reset detected"):T("五小时额度已到重置时间","5-hour reset time reached"),AutoSize=true,Location=new Point(18,14),
             Font=new Font(UiFont,19,FontStyle.Bold,GraphicsUnit.Pixel),ForeColor=Color.FromArgb(12,105,83)});
-        popup.Controls.Add(new Label {Text=(test?T("示例","Preview"):early?T("检测时间","Detected"):T("预计重置","Expected"))+"   "+Local(time)+T("   ·   以 Codex 显示为准","  ·  Check Codex"),AutoSize=true,Location=new Point(19,78)});
-        popup.Controls.Add(new Label {Text=test?T("这是试听示例，当前额度没有变化。","Preview only. Your usage is unchanged."):T("可以继续使用 Codex 了。","You can try using Codex again."),AutoSize=true,Location=new Point(19,49),ForeColor=Color.FromArgb(34,45,53)});
+        notice.Controls.Add(new Label {Text=(test?T("示例","Preview"):early?T("检测时间","Detected"):T("预计重置","Expected"))+"   "+Local(time)+T("   ·   以 Codex 显示为准","  ·  Check Codex"),AutoSize=true,Location=new Point(19,78)});
+        notice.Controls.Add(new Label {Text=test?T("这是试听示例，当前额度没有变化。","Preview only. Your usage is unchanged."):T("可以继续使用 Codex 了。","You can try using Codex again."),AutoSize=true,Location=new Point(19,49),ForeColor=Color.FromArgb(34,45,53)});
         var ok=new Button {Text=T("知道了","Got it"),Location=new Point(266,108),Size=new Size(94,32)};
-        popup.FormClosed+=delegate {StopAlert();};
-        if(alarm){
+        notice.FormClosed+=delegate {StopAlert();};
+        if(notice.Audible){
             ok.Text=T("停止","Stop");
 
             if(!test){
                 var later=new Button {Text=T("5 分钟后再响","Snooze 5 min"),Location=new Point(116,108),Size=new Size(142,32)};
                 later.Click+=delegate {
                     snoozeUntil=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;
-                    snoozeOrigin=time;SaveState();
-                    popup.Close();
+                    snoozeOrigin=time;snoozeEarly=early;SaveState();
+                    notice.Close();
                 };
-                popup.Controls.Add(later);
+                notice.Controls.Add(later);
             }
         }
-        ok.Click+=delegate {popup.Close();};
-        popup.Controls.Add(ok);
-        var area=Screen.PrimaryScreen.WorkingArea;
-        popup.Location=new Point(area.Right-popup.Width-16,area.Bottom-popup.Height-16);
-        popup.Show();
-        if(!early){
-            Ring(alarm && !test);
-            if(toneIndex==6 && !test)RepeatUntilClosed(popup);
-        }
+        ok.Click+=delegate {notice.Close();};
+        notice.Controls.Add(ok);
+        return notice;
     }
     static bool Due(long now,long t,long last) {return t>0 && t>last && now>=t;}
     static long Number(string[] parts,int index,long min,long max,long fallback=0){
@@ -372,13 +381,14 @@ class Reminder {
             snoozeUntil=Number(parts,3,0,now+300);
             snoozeOrigin=Number(parts,4,0,now);
             if(snoozeOrigin==0)snoozeUntil=0;
+            snoozeEarly=snoozeUntil>0 && Number(parts,5,0,1)==1;
             if(used<0)pending=0;
         }catch(IOException){}catch(UnauthorizedAccessException){}
     }
     static void SaveState(){
         try{
             string tmp=state+".tmp";
-            File.WriteAllText(tmp,pending+" "+sent+" "+used+" "+snoozeUntil+" "+snoozeOrigin);
+            File.WriteAllText(tmp,pending+" "+sent+" "+used+" "+snoozeUntil+" "+snoozeOrigin+" "+(snoozeEarly?"1":"0"));
             if(File.Exists(state))File.Replace(tmp,state,null);else File.Move(tmp,state);
         }catch(IOException){}catch(UnauthorizedAccessException){}
     }
@@ -620,42 +630,27 @@ class Reminder {
                 }finally{SelectObject(dc,old);DeleteObject(h);DeleteDC(dc);}
         }
     }
-    static byte[] Chimes(int tone=0) {
-        const int rate=24000;
-        int cycle=tone==6?rate:rate/2,n=cycle*3;
-        using(var m=new MemoryStream())using(var w=new BinaryWriter(m)){
-            w.Write(Encoding.ASCII.GetBytes("RIFF"));w.Write(36+n*2);
-            w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));w.Write(16);w.Write((short)1);w.Write((short)1);
-            w.Write(rate);w.Write(rate*2);w.Write((short)2);w.Write((short)16);
-            w.Write(Encoding.ASCII.GetBytes("data"));w.Write(n*2);
-            for(int i=0;i<n;i++){
-                double t=(i%cycle)/(double)rate;
-                if(tone==6){
-                    double env=Math.Max(0,Math.Min(1,Math.Min(t/.025,(.72-t)/.09)));
-                    double phase=2*Math.PI*(740*t+420*t*t);
-                    double signal=.76*Math.Sin(phase)+.18*Math.Sin(2*phase)+.06*Math.Sin(3*phase);
-                    w.Write((short)(27800*env*signal));
-                    continue;
-                }
-                double v=t>=.32?0:Math.Min(1,t*160)*Math.Exp(-8*t)*Math.Min(1,(.32-t)*60);
-                double a=2*Math.PI*t;
-                double x=Math.Sin(880*a);
-                if(tone==1)x=Math.Sin(a*530-9*Math.Exp(-36*t))*Math.Exp(-3*t);
-                if(tone==2)x=(Math.Sin(620*a)+.58*Math.Sin(997*a)+.24*Math.Sin(1690*a))*Math.Exp(-22*t);
-                if(tone==3)x=.70*Math.Sin(1230*a)+.28*Math.Sin(2608*a)*Math.Exp(-5*t)+.18*Math.Sin(3912*a)*Math.Exp(-9*t);
-                w.Write((short)(15000*v*x));
-            }
-            return m.ToArray();
-        }
-    }
-    static readonly string soundFile=Path.Combine(folder,"sound.txt");
-    static readonly string[] sounds={T("经典提示","Classic"),T("柔和水滴","Water drop"),T("木鱼","Wood block"),T("玻璃铃","Glass bell"),T("自定义","Custom"),T("静音（仅弹窗）","Silent (popup only)"),T("醒目提醒","Attention"),T("晨光闹钟","Morning light"),T("卡农 · 轻柔","Canon · Soft"),T("卡农 · 摇滚","Canon · Rock"),T("致爱丽丝","Für Elise")};
-    static readonly string[] music={"Morning.wav","Canon.wav","CanonRock.wav","Elise.wav"};
-    static volatile bool customPlaying;
-    static bool Musical(){return toneIndex>=7 || toneIndex==4;}
+    static string soundFile=Path.Combine(folder,"sound.txt");
+    static readonly string[] sounds={T("晨光 · 变奏一","Dawn · Variation 1"),T("雀跃 · 变奏七","Joy · Variation 7"),T("静夜 · 咏叹调","Night · Aria"),T("钢管掉落","Metal pipe falling"),T("自定义","Custom"),T("静音（仅弹窗）","Silent (popup only)")};
+    static readonly string[] music={"01-Variation-1.mp3","02-Variation-7.mp3","03-Aria.mp3","Metal-Pipe-Falling.mp3"};
+    static volatile bool audioPlaying;
     static int toneIndex;
     static string custom="";
     static int generation;
+    static volatile int volume=100,fadeSeconds=5;
+    static readonly int[] fadeOptions={0,3,5,10,15};
+    static int Level(int target,int seconds,long elapsed){
+        if(seconds==0 || elapsed>=seconds*1000)return target*10;
+        // MCI volume is 0..1000. Ramp once per alert, across short repeats.
+        return (int)Math.Round(target*10*(0.25+0.75*elapsed/(seconds*1000.0)));
+    }
+    static bool ApplyVolume(string alias,long elapsed,ref int previous){
+        int level=Level(volume,fadeSeconds,elapsed);
+        if(level==previous)return true;
+        if(!Mci("setaudio "+alias+" volume to "+level.ToString(CultureInfo.InvariantCulture)))return false;
+        previous=level;
+        return true;
+    }
     static readonly object audioLock=new object();
     [System.Runtime.InteropServices.DllImport("winmm.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
     static extern int mciSendString(string command,StringBuilder reply,int capacity,IntPtr callback);
@@ -665,7 +660,8 @@ class Reminder {
         string ext=Path.GetExtension(path).ToLowerInvariant();
         if(ext!=".wav" && ext!=".mp3")return false;
         string alias="rem"+Guid.NewGuid().ToString("N").Substring(0,10);
-        string type=ext==".wav"?"waveaudio":"mpegvideo";
+        // The waveaudio driver does not provide a per-stream volume control.
+        const string type="mpegvideo";
         if(!Mci("open \""+path+"\" type "+type+" alias "+alias))return false;
         try{
             var output=new StringBuilder(64);
@@ -673,92 +669,133 @@ class Reminder {
             if(!Mci("set "+alias+" time format milliseconds") ||
                mciSendString("status "+alias+" length",output,64,IntPtr.Zero)!=0 ||
                !int.TryParse(output.ToString(),out ms) || ms<1)return false;
+            int previous=-1;
+            if(!ApplyVolume(alias,0,ref previous))return false;
             if(!play)return true;
-            customPlaying=true;
+            audioPlaying=true;
             var watch=System.Diagnostics.Stopwatch.StartNew();
             try{
                 do{
                     if(ticket!=generation)return true;
-                    if(!Mci("play "+alias+" from 0"))return false;
+                    if(!ApplyVolume(alias,watch.ElapsedMilliseconds,ref previous) ||
+                       !Mci("play "+alias+" from 0"))return false;
                     do{
-                        System.Threading.Thread.Sleep(100);
-                        if(ticket!=generation || watch.ElapsedMilliseconds>=(loop?300000:12000))return true;
+                        System.Threading.Thread.Sleep(watch.ElapsedMilliseconds<fadeSeconds*1000?50:100);
+                        if(ticket!=generation || (loop && watch.ElapsedMilliseconds>=300000))return true;
+                        if(!ApplyVolume(alias,watch.ElapsedMilliseconds,ref previous))return false;
                         output.Clear();
                         if(mciSendString("status "+alias+" mode",output,64,IntPtr.Zero)!=0)return false;
                     }while(output.ToString()!="stopped");
-                }while(loop);
+                }while(loop && watch.ElapsedMilliseconds+ms<=300000);
                 return true;
-            }finally{customPlaying=false;Mci("stop "+alias);}
+            }finally{audioPlaying=false;Mci("stop "+alias);}
         }finally{Mci("close "+alias);}
     }
-    static Timer repeatTimer;
-    static volatile System.Media.SoundPlayer activeAlert;
     static void StopAlert(){
-        if(repeatTimer!=null){repeatTimer.Stop();repeatTimer.Dispose();repeatTimer=null;}
         System.Threading.Interlocked.Increment(ref generation);
-        var playing=activeAlert;
-        if(playing!=null)try{playing.Stop();}catch(ObjectDisposedException){}
     }
-    static void RepeatUntilClosed(Form notice){
-        int groups=1;
-        repeatTimer=new Timer{Interval=15000};
-        repeatTimer.Tick+=delegate {
-            if(notice.IsDisposed || !notice.Visible || toneIndex!=6){StopAlert();return;}
-            Ring();
-            if(++groups==3)repeatTimer.Stop();
-        };
-
-        repeatTimer.Start();
+    // MCI needs a file path. Only unpack the selected sound while it is in use.
+    static bool EmbeddedAudio(int index,bool play,int ticket,bool loop){
+        string path=Path.Combine(Path.GetTempPath(),"CodexAlarm-"+Guid.NewGuid().ToString("N")+".mp3");
+        try{
+            using(var source=typeof(Reminder).Assembly.GetManifestResourceStream(music[index])){
+                if(source==null)return false;
+                using(var output=new FileStream(path,FileMode.CreateNew,FileAccess.Write))source.CopyTo(output);
+            }
+            return CustomAudio(path,play,ticket,loop);
+        }finally{
+            try{File.Delete(path);}catch(IOException){}catch(UnauthorizedAccessException){}
+        }
+    }
+    // The Windows MCI MPEG driver can fail with error 266 on MTA pool threads.
+    static System.Threading.Thread StartAudioWorker(System.Threading.ThreadStart work){
+        var worker=new System.Threading.Thread(work);
+        worker.IsBackground=true;
+        worker.SetApartmentState(System.Threading.ApartmentState.STA);
+        worker.Start();
+        return worker;
     }
     static void Ring(bool loop=false){
         int ticket=System.Threading.Interlocked.Increment(ref generation);
         int selected=toneIndex;string path=custom;
         if(selected==5)return;
-        System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+        StartAudioWorker(delegate {
             lock(audioLock){
                 if(ticket!=generation)return;
                 try{
-                    if(selected>=7){
-                        using(var stream=typeof(Reminder).Assembly.GetManifestResourceStream(music[selected-7]))
-                        using(var player=new System.Media.SoundPlayer(stream)){
-                            player.Load();
-                            activeAlert=player;
-                            try{
-                                if(ticket!=generation)return;
-                                if(loop)player.PlayLooping();else player.Play();
-                                int ms=loop?300000:12000;
-                                for(int j=0;j<ms && generation==ticket;j+=100)System.Threading.Thread.Sleep(100);
-                                player.Stop();
-                            }finally{activeAlert=null;}
-                        }
-                        return;
-                    }
                     if(selected==4 && CustomAudio(path,true,ticket,loop))return;
-                    using(var stream=new MemoryStream(Chimes(selected)))
-                    using(var player=new System.Media.SoundPlayer(stream)){
-                        activeAlert=player;
-                        try{if(ticket==generation){player.Play();for(int j=0;j<(selected==6?3000:1500) && ticket==generation;j+=50)System.Threading.Thread.Sleep(50);player.Stop();}}finally{activeAlert=null;}
-                    }
-                }catch(Exception){
-                    for(int i=0;i<3 && ticket==generation;i++){System.Media.SystemSounds.Asterisk.Play();System.Threading.Thread.Sleep(1000);}
-                }
+                    if(EmbeddedAudio(selected==4?0:selected,true,ticket,loop))return;
+                }catch(Exception){}
+                // A system beep would bypass the user's volume or mute setting.
+                if(ticket==generation && tray!=null && volume>0)try{
+                    tray.ShowBalloonTip(4000,"Codex Reset Reminder",T("无法播放闹铃，请检查音频设备。","Alarm playback failed. Check your audio device."),ToolTipIcon.Warning);
+                }catch(InvalidOperationException){}
             }
         });
     }
+    // Old numeric presets were removed. Keep only custom and mute across upgrades.
+    static int SoundIndex(string value){
+        if(value=="4")return 4;
+        if(value=="5")return 5;
+        return Math.Max(0,Array.IndexOf(music,value));
+    }
     static void LoadSound(){
-        toneIndex=7;custom="";
+        toneIndex=0;custom="";volume=100;fadeSeconds=5;
         try{
             if(!File.Exists(soundFile))return;
-            string[] lines=File.ReadAllLines(soundFile);int num;
+            string[] lines=File.ReadAllLines(soundFile);
             if(lines.Length>1 && lines[1].IndexOfAny(Path.GetInvalidPathChars())<0)custom=lines[1];
-            if(lines.Length>0 && int.TryParse(lines[0],out num) && num>=0 && num<sounds.Length)toneIndex=num;
+            if(lines.Length>0)toneIndex=SoundIndex(lines[0]);
+            volume=(int)Number(lines,2,0,100,100);
+            int seconds=(int)Number(lines,3,0,15,5);
+            if(fadeOptions.Contains(seconds))fadeSeconds=seconds;
         }catch(IOException){}catch(UnauthorizedAccessException){}
     }
-    static void SelectSound(int index,string path){
+    static bool SaveSound(int index,string path){
         try{
-            File.WriteAllLines(soundFile,new string[]{index.ToString(),path});
-            snoozeUntil=0;SaveState();StopAlert();toneIndex=index;custom=path;Ring();
-        }catch(Exception){MessageBox.Show(T("无法保存声音设置。","Could not save sound settings."));}
+            string tmp=soundFile+".tmp";
+            File.WriteAllLines(tmp,new string[]{index<music.Length?music[index]:index.ToString(),path,
+                volume.ToString(CultureInfo.InvariantCulture),fadeSeconds.ToString(CultureInfo.InvariantCulture)});
+            if(File.Exists(soundFile))File.Replace(tmp,soundFile,null);else File.Move(tmp,soundFile);
+            return true;
+        }catch(Exception){MessageBox.Show(T("无法保存声音设置。","Could not save sound settings."));return false;}
+    }
+    static void SelectSound(int index,string path){
+        if(RealNoticeOpen() || !SaveSound(index,path))return;
+        StopAlert();toneIndex=index;custom=path;Ring();
+    }
+    static string FadeLabel(int seconds){
+        return seconds==0?T("关闭","Off"):seconds+T(" 秒"," s");
+    }
+    static void AddVolumeMenu(ToolStripMenuItem root){
+        var caption=new ToolStripLabel();
+        var slider=new TrackBar {Minimum=0,Maximum=100,Value=volume,SmallChange=1,LargeChange=10,
+            TickStyle=TickStyle.None,AutoSize=false,Width=206,Height=28,AccessibleName=T("闹铃音量","Alarm volume")};
+        var host=new ToolStripControlHost(slider){AutoSize=false,Size=slider.Size,Margin=new Padding(6,0,6,2)};
+        var fade=new ToolStripMenuItem();
+        Action refresh=delegate {
+            caption.Text=T("闹铃音量  ·  ","Alarm volume  ·  ")+volume+"%";
+            fade.Text=T("渐响  ·  ","Fade in  ·  ")+FadeLabel(fadeSeconds);
+            for(int i=0;i<fade.DropDownItems.Count;i++)
+                ((ToolStripMenuItem)fade.DropDownItems[i]).Checked=fadeOptions[i]==fadeSeconds;
+        };
+        bool dirty=false;
+        slider.ValueChanged+=delegate {volume=slider.Value;dirty=true;refresh();};
+        Action commit=delegate {if(dirty && SaveSound(toneIndex,custom))dirty=false;};
+        slider.MouseUp+=delegate {commit();};
+        slider.KeyUp+=delegate {commit();};
+        root.DropDownClosed+=delegate {commit();};
+        foreach(int duration in fadeOptions){
+            int seconds=duration;
+            fade.DropDownItems.Add(FadeLabel(seconds),null,delegate {
+                fadeSeconds=seconds;refresh();dirty=!SaveSound(toneIndex,custom);
+            });
+        }
+        root.DropDownItems.Add(caption);
+        root.DropDownItems.Add(host);
+        root.DropDownItems.Add(fade);
+        root.DropDownItems.Add(new ToolStripSeparator());
+        refresh();
     }
     static void ChooseFile(){
         using(var d=new OpenFileDialog()){
@@ -776,36 +813,38 @@ class Reminder {
         LoadSound();
         var root=new ToolStripMenuItem();
         var options=new ToolStripMenuItem[sounds.Length];
-        var classics=new ToolStripMenuItem(T("古典与改编","Classical & arrangements"));
+        var import=new ToolStripMenuItem(T("导入本地闹铃…","Import local alarm…"),null,delegate{ChooseFile();});
         for(int i=0;i<sounds.Length;i++){
             int id=i;
             var item=new ToolStripMenuItem(sounds[i]);
             item.Click+=delegate {if(id==4 && !File.Exists(custom))ChooseFile();else SelectSound(id,custom);};
             options[i]=item;
             if(i==4)root.DropDownItems.Add(new ToolStripSeparator());
-            if(i>=8)classics.DropDownItems.Add(item);
-            else if(i>=6)root.DropDownItems.Insert(0,item);
-            else root.DropDownItems.Add(item);
-            if(i==4)root.DropDownItems.Add(T("导入本地闹铃…","Import local alarm…"),null,delegate{ChooseFile();});
+            root.DropDownItems.Add(item);
+            if(i==4)root.DropDownItems.Add(import);
         }
         root.DropDownItems.Add(new ToolStripSeparator());
-        root.DropDownItems.Insert(1,classics);
-        var preview=root.DropDownItems.Add(T("试听当前声音（三声）","Preview three chimes"),null,delegate{Ring();});
+        AddVolumeMenu(root);
+        var preview=root.DropDownItems.Add(T("试听闹铃（完整播放一次）","Preview alarm (play once)"),null,delegate{if(!RealNoticeOpen())Ring();});
         var stop=root.DropDownItems.Add(T("停止播放","Stop playback"),null,delegate {StopAlert();});
         menu.Items.Add(root);
-        var cancel=menu.Items.Add(T("取消稍后提醒","Cancel snooze"),null,delegate {snoozeUntil=0;SaveState();});
+        var cancel=menu.Items.Add(T("取消稍后提醒","Cancel snooze"),null,delegate {CancelSnooze();});
         menu.Opening+=delegate {
             bool missing=toneIndex==4 && !File.Exists(custom);
-            root.Text=T("提醒声音  ·  ","Alert sound  ·  ")+(missing?T("文件缺失，使用经典提示","Missing file, using Classic"):sounds[toneIndex]);
-            for(int i=0;i<options.Length;i++)options[i].Checked=toneIndex==i;
+            root.Text=T("提醒声音  ·  ","Alert sound  ·  ")+(missing?T("文件缺失，使用晨光 · 变奏一","Missing file, using Dawn"):sounds[toneIndex]);
+            if(volume==0 && toneIndex!=5)root.Text+=T("（音量 0%）"," (0% volume)");
+            bool editable=!RealNoticeOpen();
+            import.Enabled=editable;
+            for(int i=0;i<options.Length;i++){
+                options[i].Checked=toneIndex==i;
+                options[i].Enabled=editable;
+            }
             options[4].Visible=!string.IsNullOrEmpty(custom);
             options[4].Text=sounds[4]+"  "+Path.GetFileName(custom).Replace("&","&&");
-            options[6].Text=T("醒目提醒（间隔 15 秒，最多 3 轮）","Attention (15s apart, up to 3 rounds)");
-            options[7].Text=T("晨光闹钟 · 渐响","Morning light · Fade in");
-            preview.Text=Musical()?T("试听闹铃（最多 12 秒）","Preview alarm (up to 12s)"):T("试听当前声音（三声）","Preview three chimes");
-            stop.Visible=activeAlert!=null || customPlaying;
+            stop.Visible=audioPlaying;
             cancel.Visible=snoozeUntil>0;
-            preview.Enabled=toneIndex!=5;
+            if(snoozeUntil>0)cancel.Text=T("取消稍后提醒 · ","Cancel snooze · ")+Local(snoozeUntil);
+            preview.Enabled=editable && toneIndex!=5;
         };
     }
     static string position=Path.Combine(folder,"position.txt");
@@ -859,15 +898,79 @@ class Reminder {
         UpdatePanel();((Badge)panel).PaintLayer();panel.Show();panel.BringToFront();
     }
     // Standalone offline tests use isolated state and never play an alarm.
+    static int VolumeTest(){
+        string original=soundFile;
+        soundFile=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
+        try{
+            File.WriteAllLines(soundFile,new[]{"4","sample.wav"});
+            LoadSound();
+            if(toneIndex!=4 || custom!="sample.wav" || volume!=100 || fadeSeconds!=5)return 81;
+            using(var menu=new ContextMenuStrip()){
+                AddSoundMenu(menu);
+                var root=(ToolStripMenuItem)menu.Items[0];
+                var slider=(TrackBar)root.DropDownItems.OfType<ToolStripControlHost>().Single().Control;
+                var fade=root.DropDownItems.OfType<ToolStripMenuItem>().Single(item=>item.HasDropDownItems);
+                slider.Value=64;
+                fade.DropDownItems[3].PerformClick();
+                volume=0;fadeSeconds=0;LoadSound();
+                if(volume!=64 || fadeSeconds!=10 || toneIndex!=4 || custom!="sample.wav")return 82;
+                slider.Value=0;
+                fade.DropDownItems[0].PerformClick();
+                LoadSound();
+                if(volume!=0 || fadeSeconds!=0)return 83;
+            }
+            File.WriteAllLines(soundFile,new[]{"5","","999","-2"});
+            LoadSound();
+            if(toneIndex!=5 || volume!=100 || fadeSeconds!=5)return 84;
+            foreach(int seconds in fadeOptions){
+                int previous=-1;
+                for(int ms=0;ms<=16000;ms+=50){
+                    int level=Level(80,seconds,ms);
+                    if(level<previous || level>800 || Level(0,seconds,ms)!=0)return 85;
+                    if(ms>=seconds*1000 && level!=800)return 86;
+                    if(ms==0 && seconds>0 && level!=200)return 87;
+                    previous=level;
+                }
+            }
+            return 0;
+        }finally{
+            File.Delete(soundFile);File.Delete(soundFile+".tmp");soundFile=original;
+        }
+    }
+    static int NoticeTest(){
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach(bool zh in new[]{true,false}){
+            chinese=zh;
+            foreach(int tone in new[]{0,1,2,3,4,5})
+            foreach(bool early in new[]{false,true})
+            foreach(bool test in new[]{false,true}){
+                toneIndex=tone;
+                using(var notice=BuildNotice(now,test,early)){
+                    popup=notice;
+                    if(RealNoticeOpen()==test || notice.Audible!=(tone!=5))return 71;
+                    int buttons=notice.Controls.OfType<Button>().Count();
+                    if(buttons!=(!test && tone!=5?2:1))return 72;
+                    if(!test){
+                        ShowNotice(now,true);
+                        if(popup!=notice || notice.IsDisposed)return 73;
+                    }
+                }
+                if(RealNoticeOpen())return 74;
+            }
+        }
+        return 0;
+    }
     static int SelfTest(){
         string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());
         Directory.CreateDirectory(tmp);state=Path.Combine(tmp,"test.txt");accountFile=Path.Combine(tmp,"account.txt");
         try{
             long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            pending=now+4500;sent=now-10;used=100;snoozeOrigin=sent;snoozeUntil=now+300;
-            SaveState();pending=sent=used=snoozeOrigin=snoozeUntil=0;LoadState();
-            if(pending!=now+4500 || used!=100 || snoozeUntil!=now+300 || snoozeOrigin!=now-10)return 11;
-            snoozeUntil=0;SaveState();LoadState();if(snoozeUntil!=0)return 12;
+            pending=now+4500;sent=now-10;used=100;snoozeOrigin=sent;snoozeUntil=now+300;snoozeEarly=true;
+            SaveState();pending=sent=used=snoozeOrigin=snoozeUntil=0;snoozeEarly=false;LoadState();
+            if(pending!=now+4500 || used!=100 || snoozeUntil!=now+300 || snoozeOrigin!=now-10 || !snoozeEarly)return 11;
+            CancelSnooze();LoadState();if(snoozeUntil!=0 || snoozeEarly || snoozeOrigin!=0)return 12;
+            File.WriteAllText(state,pending+" "+sent+" 100 "+(now+200)+" "+sent);
+            LoadState();if(snoozeUntil!=now+200 || snoozeEarly)return 27;
             File.WriteAllText(state,"99999999999999 -2 102 -5 broken");
             LoadState();if(pending!=0 || sent!=0 || used!=-1 || snoozeUntil!=0)return 13;
             if(Due(now,now+1,0) || !Due(now,now,0) || Due(now,now,now) || Due(now,0,0))return 14;
@@ -878,15 +981,9 @@ class Reminder {
                 if(item==null || item.used_percent!=n || ReadWindow(sample,"primary",10080)!=null)return 16;
             }
             if(ReadWindow("{\"primary\":null}","primary",300)!=null)return 17;
-            foreach(int n in new int[]{0,1,2,3,6}){
-                var b=Chimes(n);int bursts=0;bool on=false;
-                for(int p=44;p<b.Length;p+=480){
-                    bool loud=false;
-                    for(int j=p;j<p+480;j+=2)if(Math.Abs((int)BitConverter.ToInt16(b,j))>100)loud=true;
-                    if(loud && !on)bursts++;on=loud;
-                }
-                if(bursts!=3)return 18;
-            }
+            for(int n=0;n<=10;n++)
+                if(SoundIndex(n.ToString())!=(n==4 || n==5?n:0))return 18;
+            for(int n=0;n<music.Length;n++)if(SoundIndex(music[n])!=n)return 18;
             var a=new Entry{identity=Identity("test@example.org","demo"),primary=new Window{resets_at=now+500},timestamp=DateTimeOffset.UtcNow};
             HandleAccount(a);
             if(paused || incoming!=a || lastAccount!=a.identity)return 19;
@@ -1257,6 +1354,9 @@ class Reminder {
             lastSuccess=UpdateTime();
             available=info.VersionNumber()>currentVersion?info.VersionNumber().ToString(3):"";
             nextUpdate=lastSuccess+86400;SaveUpdates();
+            if(!manual && popup!=null && !popup.IsDisposed && OfferUpdate(info.VersionNumber(),false)){
+                nextUpdate=UpdateTime()+300;SaveUpdates();return;
+            }
             if(OfferUpdate(info.VersionNumber(),manual))ShowRelease(info);
             else if(manual)MessageBox.Show(T("暂无更新，当前版本为 v","No update available. Current version is v")+currentVersion.ToString(3),"Codex Reset Reminder");
         };
@@ -1367,15 +1467,15 @@ class Reminder {
             return 0;
         }
         if(args.Contains("--alarm-test")){
-            for(int selected=7;selected<sounds.Length;selected++)
-            using(var stream=typeof(Reminder).Assembly.GetManifestResourceStream(music[selected-7]))
-            using(var player=new System.Media.SoundPlayer(stream)){
-                player.Load();Console.WriteLine("Embedded WAV bytes: "+stream.Length);
-                if(stream.Length<500000)return 1;
-            }
-            return 0;
+            if(music.Length!=4 || sounds.Length!=6)return 1;
+            bool passed=false;
+            var worker=StartAudioWorker(delegate {
+                if(System.Threading.Thread.CurrentThread.GetApartmentState()!=System.Threading.ApartmentState.STA)return;
+                for(int i=0;i<music.Length;i++)if(!EmbeddedAudio(i,false,0,false))return;
+                passed=true;
+            });
+            return worker.Join(15000) && passed?0:1;
         }
-        if(args.Contains("--wav")){File.WriteAllBytes("sample.wav",Chimes(args.Contains("--attention")?6:0));return 0;}
         if(args.Contains("--details-preview")){
             if(args.Length>=2)chinese=CultureInfo.GetCultureInfo(args[1]).TwoLetterISOLanguageName=="zh";
             if(args.Contains("demo")){
@@ -1385,6 +1485,8 @@ class Reminder {
             using(var bmp=RenderDetails(args.Contains("125")?1.25f:1f,args.Contains("dark"),0))bmp.Save("details.png");
             return 0;
         }
+        if(args.Contains("--volume-test"))return VolumeTest();
+        if(args.Contains("--notice-test"))return NoticeTest();
         if(args.Contains("--self-test"))return SelfTest();
         if(args.Contains("--regress")){
             string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());
@@ -1443,7 +1545,8 @@ class Reminder {
             var hide=menu.Items.Add(T("隐藏悬浮窗","Hide widget"),null,delegate {if(panel!=null)panel.Hide();});
             menu.Opening+=delegate {hide.Visible=panel!=null && panel.Visible;show.Visible=panel==null || !panel.Visible;};
             AddSoundMenu(menu);
-            menu.Items.Add(T("预览提醒","Preview reminder"),null,delegate {ShowNotice(DateTimeOffset.Now.ToUnixTimeSeconds(),true);});
+            var previewNotice=menu.Items.Add(T("预览提醒","Preview reminder"),null,delegate {ShowNotice(DateTimeOffset.Now.ToUnixTimeSeconds(),true);});
+            menu.Opening+=delegate {previewNotice.Enabled=!RealNoticeOpen();};
             startup=new ToolStripMenuItem(T("登录时启动","Start at sign-in"));
             using(var key=Registry.CurrentUser.OpenSubKey(run)) startup.Checked=key!=null && key.GetValue(name)!=null;
             startup.Click+=delegate {
@@ -1465,7 +1568,7 @@ class Reminder {
                 var pulse=new Timer {Interval=750};
                 bool initial=!args.Contains("--tray");
                 pulse.Tick+=delegate {
-                    if(!awaitingAccount && !paused && snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false);
+                    if(!awaitingAccount && !paused && snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false,snoozeEarly);
                     if(nextPoll==0)Poll(true);
                     if(initial || wake.WaitOne(0)){
                         bool firstShow=initial;initial=false;OpenPanel();
@@ -1477,6 +1580,8 @@ class Reminder {
                 };
                 pulse.Start();
                 Application.Run();
+                StopAlert();
+                lock(audioLock){} // Wait for MCI close and temporary file cleanup.
             }
         }
         return 0;
