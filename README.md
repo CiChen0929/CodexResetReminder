@@ -14,7 +14,7 @@ Right-click **Software updates** to check now, see the last successful check, di
 
 **Ring while locked** is on by default. Turn it off in the right-click menu for popup-only reminders while locked, without replay on unlock. Silent mode and volume still apply. This option does not prevent sleep.
 
-The optional **Stay awake on AC** menu setting requests system and process availability while an audible alarm is pending and the PC is plugged in. It allows locking and display timeout. It can increase power use. Manual sleep, lid closure, shutdown and OS power policies may prevent timely alerts. The widget refreshes on resume and retries interrupted reminders.
+**Stay awake on AC** is also on by default. You can turn either option off independently from the right-click menu. Version 1.3.8 did not record an explicit off choice for AC power, so after upgrading you may need to turn it off once more. The widget requests system and process availability while an audible alarm is pending and the PC is plugged in. It allows locking and display timeout. It can increase power use. Manual sleep, lid closure, shutdown and OS power policies may prevent timely alerts. The widget refreshes on resume and retries interrupted reminders.
 
 Under **Alert sound**, adjust the alarm volume (0–100%) independently of Windows. The slider works during playback. Fade in starts at 25% of the selected volume and reaches it over 3, 5, 10 or 15 seconds. Select Off for immediate playback at the chosen level. Defaults are 100% and 5 seconds. The ramp runs once per alert, including when a short sound repeats. Previews and imports use the same settings.
 
@@ -44,7 +44,7 @@ Run `.\build.ps1` in Windows PowerShell to produce `bin\CodexResetReminder.exe`.
 
 右键菜单中的「锁屏时响铃」默认开启。取消勾选后，锁屏期间到期的提醒只保留弹窗，解锁后不补响。静音和音量设置仍然有效。此开关不改变电脑睡眠行为。
 
-右键勾选「接电时保持运行」后，在接通电源且有待响闹铃时，程序请求 Windows 暂缓自动睡眠。仍可锁屏、熄屏，耗电会增加。拔电、静音、退出程序或没有待响提醒时释放请求。手动睡眠、合盖、关机或系统电源策略仍可能影响准时提醒。恢复运行后会刷新额度，并尝试补响被中断的提醒。
+「接电时保持运行」也默认开启。两个开关都能在右键菜单中单独关闭，重启后保留选择。v1.3.8 未单独记录接电选项的关闭状态，升级后如需关闭，请重新取消勾选。启用后，在接通电源且有待响闹铃时，程序请求 Windows 暂缓自动睡眠。仍可锁屏、熄屏，耗电会增加。拔电、静音、退出程序或没有待响提醒时释放请求。手动睡眠、合盖、关机或系统电源策略仍可能影响准时提醒。恢复运行后会刷新额度，并尝试补响被中断的提醒。
 
 在「提醒声音」中拖动「闹铃音量」滑块（0–100%），播放时也能调整，不改变 Windows 或其他应用的音量。「渐响」从设定音量的 25% 开始，可选 3、5、10、15 秒或关闭。默认音量 100%，渐响 5 秒。每次提醒只渐响一次，短铃声循环时音量会继续上升。试听和导入的音频使用相同设置。
 

@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.8.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.8.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.9.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.9.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.8\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.9\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -346,7 +346,7 @@ class Reminder {
     static extern bool PowerClearRequest(Microsoft.Win32.SafeHandles.SafeFileHandle handle,int kind);
     const int SystemRequired=1,ExecutionRequired=3;
     static Microsoft.Win32.SafeHandles.SafeFileHandle powerHandle;
-    static bool keepOnAC,executionHeld;
+    static bool keepOnAC=true,executionHeld;
     static string powerFile=Path.Combine(folder,"keep-on-ac.txt");
     static long lastPulse,readyAt,ringAt,alarmStarted,retryPowerAt;
     static int resumeSignal;
@@ -412,7 +412,10 @@ class Reminder {
         executionHeld=PowerSetRequest(handle,ExecutionRequired);
     }
     static void AddPowerMenu(ContextMenuStrip menu){
-        keepOnAC=File.Exists(powerFile);
+        // v1.3.8 wrote "on" or removed the file. Missing settings now default to on.
+        try{keepOnAC=!File.Exists(powerFile) || !String.Equals(File.ReadAllText(powerFile).Trim(),"off",StringComparison.OrdinalIgnoreCase);}
+        catch(IOException){keepOnAC=false;}
+        catch(UnauthorizedAccessException){keepOnAC=false;}
         var item=new ToolStripMenuItem();
         menu.Items.Add(item);
         menu.Opening+=delegate {
@@ -424,7 +427,9 @@ class Reminder {
         };
         item.Click+=delegate {
             try{
-                if(keepOnAC)File.Delete(powerFile);else File.WriteAllText(powerFile,"on");
+                string tmp=powerFile+".tmp";
+                File.WriteAllText(tmp,keepOnAC?"off":"on");
+                if(File.Exists(powerFile))File.Replace(tmp,powerFile,null);else File.Move(tmp,powerFile);
                 keepOnAC=!keepOnAC;retryPowerAt=0;UpdatePower(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             }catch(Exception){MessageBox.Show(T("无法保存接电设置。","Could not save the AC power setting."));}
         };
@@ -1089,6 +1094,41 @@ class Reminder {
             File.Delete(soundFile);File.Delete(soundFile+".tmp");soundFile=original;
         }
     }
+    static int PowerMenuTest(){
+        string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        powerFile=Path.Combine(tmp,"keep-on-ac.txt");
+        lockMuteFile=Path.Combine(tmp,"mute-while-locked.txt");
+        try{
+            using(var menu=new ContextMenuStrip()){
+                AddLockMenu(menu);AddPowerMenu(menu);
+                if(!keepOnAC || !ringWhileLocked)return 131;
+                menu.Items[1].PerformClick();
+                if(keepOnAC || !ringWhileLocked || File.ReadAllText(powerFile)!="off")return 132;
+                menu.Items[0].PerformClick();
+            }
+            keepOnAC=ringWhileLocked=true;
+            using(var menu=new ContextMenuStrip()){
+                AddLockMenu(menu);AddPowerMenu(menu);
+                if(keepOnAC || ringWhileLocked)return 133;
+                menu.Items[1].PerformClick();
+                if(!keepOnAC || ringWhileLocked || File.ReadAllText(powerFile)!="on")return 134;
+            }
+            keepOnAC=false;
+            using(var menu=new ContextMenuStrip()){
+                AddPowerMenu(menu);
+                if(!keepOnAC)return 135;
+            }
+            File.Delete(powerFile);keepOnAC=false;
+            using(var menu=new ContextMenuStrip()){
+                AddPowerMenu(menu);
+                if(!keepOnAC)return 136;
+            }
+            return 0;
+        }finally{
+            File.Delete(powerFile);File.Delete(powerFile+".tmp");File.Delete(lockMuteFile);Directory.Delete(tmp);
+        }
+    }
     static int LockMenuTest(){
         lockMuteFile=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1709,6 +1749,7 @@ class Reminder {
             using(var bmp=RenderDetails(args.Contains("125")?1.25f:1f,args.Contains("dark"),0))bmp.Save("details.png");
             return 0;
         }
+        if(args.Contains("--power-test"))return PowerMenuTest();
         if(args.Contains("--lock-test"))return LockMenuTest();
         if(args.Contains("--wake-test"))return WakeTest();
         if(args.Contains("--volume-test"))return VolumeTest();
