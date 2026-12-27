@@ -7,15 +7,15 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.1.1.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
     static string T(string zh,string en){return chinese?zh:en;}
     static string UiFont {get{return T("Microsoft YaHei UI","Segoe UI");}}
     public class Window { public int window_minutes; public long resets_at; public double used_percent; }
-    class Entry { public DateTimeOffset timestamp; public Window primary,secondary; }
+    class Entry { public string identity,label; public DateTimeOffset timestamp; public Window primary,secondary; }
     static string home = Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex");
     static string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexResetReminder");
     static string state = Path.Combine(folder,"timer.txt");
@@ -148,25 +148,65 @@ class Reminder {
         }
         if(newest!=null)ApplyEntry(newest,false);
     }
-    [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
-    static extern bool QueryFullProcessImageName(IntPtr process,int flags,StringBuilder path,ref int length);
+    // Ask Windows for the registered Store package. No running UI or PATH lookup required.
+    const string family="OpenAI.Codex_2p2nqsd0c76g0";
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
+    static extern int GetPackagesByPackageFamily(string family,ref int count,IntPtr names,ref int chars,IntPtr buffer);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
+    static extern int GetPackagePathByFullName(string full,ref int size,StringBuilder path);
     static string FindCodex(){
-        string root=Environment.GetEnvironmentVariable("ProgramW6432")??Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        string found=null;
-        foreach(var proc in System.Diagnostics.Process.GetProcessesByName("codex"))using(proc){
-            try{
+        int count=0,chars=0;
+        if(GetPackagesByPackageFamily(family,ref count,IntPtr.Zero,ref chars,IntPtr.Zero)!=122 ||
+           count<1 || count>128 || chars<1 || chars>131072)return null;
+        var names=System.Runtime.InteropServices.Marshal.AllocHGlobal(count*IntPtr.Size);
+        var buffer=System.Runtime.InteropServices.Marshal.AllocHGlobal(chars*2);
+        try{
+            if(GetPackagesByPackageFamily(family,ref count,names,ref chars,buffer)!=0)return null;
+            for(int i=0;i<count;i++){
+                var ptr=System.Runtime.InteropServices.Marshal.ReadIntPtr(names,i*IntPtr.Size);
+                string full=System.Runtime.InteropServices.Marshal.PtrToStringUni(ptr);
                 int size=2048;var path=new StringBuilder(size);
-                if(!QueryFullProcessImageName(proc.Handle,0,path,ref size))continue;
-                string exe=path.ToString();
-                if(exe.StartsWith(Path.Combine(root,@"WindowsApps\OpenAI.Codex_"),StringComparison.OrdinalIgnoreCase)
-                   && exe.EndsWith(@"\app\resources\codex.exe",StringComparison.OrdinalIgnoreCase))found=exe;
-            }catch(Exception){}
+                if(GetPackagePathByFullName(full,ref size,path)!=0)continue;
+                string exe=Path.Combine(path.ToString(),@"app\resources\codex.exe");
+                if(File.Exists(exe))return exe;
+            }
+        }finally{
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(names);
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(buffer);
         }
-        return found;
+        return null;
     }
-    static Entry QueryLimits(){
+    static string accountFile=Path.Combine(folder,"account.txt");
+    static string lastAccount="",accountLabel="",reason="";
+    static bool paused,awaitingAccount=true;
+    static string Identity(string email,string workspace){
+        using(var hash=System.Security.Cryptography.SHA256.Create()){
+            return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(
+                email.Trim().ToLowerInvariant()+"\n"+workspace))).Replace("-","");
+        }
+    }
+    static void LoadLastAccount(){
+        try{
+            if(File.Exists(accountFile)){
+                lastAccount=File.ReadAllText(accountFile).Trim();
+                if(lastAccount.Length!=0 && lastAccount.Length!=64)lastAccount="invalid";
+            }
+        }catch(Exception){lastAccount="invalid";}
+    }
+    static string Mask(string email){
+        int at=email.IndexOf('@');
+        return at>0?email.Substring(0,1)+"***"+email.Substring(at):"ChatGPT";
+    }
+    static void ClearUsage(){
+        live=false;latest=DateTimeOffset.FromUnixTimeSeconds(0);week=null;
+        pending=sent=snoozeUntil=snoozeOrigin=0;used=-1;percent="";accountLabel="";
+        if(popup!=null && !popup.IsDisposed)popup.Close();
+        StopAlert();
+    }
+    static Entry QueryLimits(Action<Entry> identified=null){
         string exe=FindCodex();
         if(exe==null)return null;
+        string id="",label="";
         var psi=new System.Diagnostics.ProcessStartInfo(exe,"app-server --listen stdio://"){
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
             RedirectStandardError=true,WorkingDirectory=folder,StandardOutputEncoding=Encoding.UTF8};
@@ -174,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.0.0\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.1.1\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -182,6 +222,12 @@ class Reminder {
                     string data=task.Result;
                     if(data.StartsWith("{\"id\":1,\"result\":",StringComparison.Ordinal)){
                         p.StandardInput.WriteLine("{\"method\":\"initialized\"}");
+                        p.StandardInput.WriteLine("{\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}");
+                    }else if(data.StartsWith("{\"id\":3,\"result\":",StringComparison.Ordinal)){
+                        string email=Field(data,"email");
+                        if(!email.Contains("@"))return new Entry{identity=""};
+                        id=Identity(email,Field(data,"workspaceName"));label=Mask(email);
+                        if(identified!=null)identified(new Entry{identity=id,label=label});
                         p.StandardInput.WriteLine("{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}");
                     }else if(data.StartsWith("{\"id\":2,\"result\":",StringComparison.Ordinal)){
                         int offset=data.IndexOf("\"rateLimits\":{",StringComparison.Ordinal);
@@ -191,7 +237,7 @@ class Reminder {
                         data=data.Replace("\"usedPercent\":","\"used_percent\":").Replace("\"resetsAt\":","\"resets_at\":").Replace("\"windowDurationMins\":","\"window_minutes\":");
                         var w=ReadWindow(data,"primary",300);
                         if(w==null)return null;
-                        return new Entry{timestamp=DateTimeOffset.UtcNow,primary=w,secondary=ReadWindow(data,"secondary",10080)};
+                        return new Entry{identity=id,label=label,timestamp=DateTimeOffset.UtcNow,primary=w,secondary=ReadWindow(data,"secondary",10080)};
                     }else if(data.Contains("\"error\":") && data.StartsWith("{\"id\":",StringComparison.Ordinal))return null;
                 }
                 return null;
@@ -201,17 +247,42 @@ class Reminder {
             }
         }
     }
+    static void FollowAccount(Entry item){
+        string id=item.identity??"";
+        awaitingAccount=false;
+        paused=id.Length==0;
+        reason=paused?T("请登录 Codex","Sign in to Codex"):"";
+        if(lastAccount!=id || (paused && (pending!=0 || snoozeUntil!=0))){
+            ClearUsage();
+            SaveState();
+            lastAccount=id;
+            try{File.WriteAllText(accountFile,id);}
+            catch(IOException){}catch(UnauthorizedAccessException){}
+        }
+        accountLabel=paused?"":item.label;
+    }
+    static void HandleAccount(Entry item){
+        incoming=null;
+        if(item!=null){
+            FollowAccount(item);
+            if(!paused && item.primary!=null)incoming=item;
+        }
+        liveFailed=incoming==null && !paused;
+    }
     static void Poll(bool force){
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if(checking || (!force && now<nextPoll))return;
         checking=true;nextPoll=now+60;
         if(details!=null && !details.IsDisposed)details.Invalidate();
-        var worker=new System.ComponentModel.BackgroundWorker();
-        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs args){args.Result=QueryLimits();};
+        var worker=new System.ComponentModel.BackgroundWorker{WorkerReportsProgress=true};
+        worker.ProgressChanged+=delegate(object sender,System.ComponentModel.ProgressChangedEventArgs args){
+            FollowAccount((Entry)args.UserState);
+            Check();
+        };
+        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs args){args.Result=QueryLimits(delegate(Entry e){worker.ReportProgress(0,e);});};
         worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs args){
             checking=false;
-            incoming=args.Error==null?args.Result as Entry:null;
-            liveFailed=incoming==null;
+            HandleAccount(args.Error==null?args.Result as Entry:null);
             worker.Dispose();
             Check();
         };
@@ -284,17 +355,15 @@ class Reminder {
     static void Check() {
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long old=pending, previous=sent, before=used;
-        bool failed=false;
-        try {Scan();} catch(Exception) {failed=true;}
-        if(incoming!=null){ApplyEntry(incoming,true);incoming=null;failed=false;}
-        if(live && !Stale())failed=false;
-        long due=Due(now,pending,sent)?pending:(Due(now,old,sent)?old:0);
+        bool failed=liveFailed && !paused;
+        if(incoming!=null){ApplyEntry(incoming,true);incoming=null;}
+        long due=paused || awaitingAccount?0:Due(now,pending,sent)?pending:(Due(now,old,sent)?old:0);
         if(due>0){ShowNotice(due,false);sent=due;nextPoll=0;}
         if(!failed && Early(now,old,pending,before,used)) ShowNotice(now,false,true);
         if(old!=pending || before!=used || previous!=sent || !File.Exists(state))
             SaveState();
-        status.Text=!Stale() && pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
-        unavailable=failed; UpdatePanel(); if(details!=null && !details.IsDisposed)details.Invalidate(); if(failed) status.Text+=T("（日志不可用）"," (logs unavailable)");
+        status.Text=paused?reason:!Stale() && pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
+        unavailable=failed; UpdatePanel(); if(details!=null && !details.IsDisposed)details.Invalidate(); if(failed) status.Text+=T("（在线查询失败）"," (offline)");
         string summary=T("Codex 五小时额度\n","Codex 5h\n")+status.Text;
         tray.Text=summary.Length>63?summary.Substring(0,63):summary;
     }
@@ -343,8 +412,8 @@ class Reminder {
                 }
             }
             g.DrawLine(rule,22,106,338,106);g.DrawLine(rule,22,215,338,215);
-            g.DrawString(unavailable?T("读取失败，正在重试","Read failed. Retrying…"):latest.ToUnixTimeSeconds()>0?(live?T("在线  ","Online  "):T("本机  ","Local  "))+latest.LocalDateTime.ToString("MM/dd HH:mm:ss",CultureInfo.InvariantCulture):T("等待本机记录","Waiting for local data"),small,muted,20,231);
-            g.DrawString(checking?T("查询中…","Checking…"):liveFailed?T("在线查询失败","Offline"):T("自动更新","Auto refresh"),small,muted,340,231,right);
+            g.DrawString(unavailable?T("读取失败，正在重试","Read failed. Retrying…"):latest.ToUnixTimeSeconds()>0?(live?T("在线  ","Online  "):T("本机  ","Local  "))+latest.LocalDateTime.ToString("MM/dd HH:mm:ss",CultureInfo.InvariantCulture):paused?reason:T("等待在线查询","Waiting for update"),small,muted,20,231);
+            g.DrawString(checking?T("查询中…","Checking…"):paused?T("已暂停","Paused"):liveFailed?T("在线查询失败","Offline"):T("自动更新","Auto refresh"),small,muted,340,231,right);
         }
     }
     static void OpenDetails(){
@@ -655,7 +724,7 @@ class Reminder {
     // Standalone offline tests use isolated state and never play an alarm.
     static int SelfTest(){
         string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());
-        Directory.CreateDirectory(tmp);state=Path.Combine(tmp,"test.txt");
+        Directory.CreateDirectory(tmp);state=Path.Combine(tmp,"test.txt");accountFile=Path.Combine(tmp,"account.txt");
         try{
             long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             pending=now+4500;sent=now-10;used=100;snoozeOrigin=sent;snoozeUntil=now+300;
@@ -681,9 +750,27 @@ class Reminder {
                 }
                 if(bursts!=3)return 18;
             }
+            var a=new Entry{identity=Identity("test@example.org","demo"),primary=new Window{resets_at=now+500},timestamp=DateTimeOffset.UtcNow};
+            HandleAccount(a);
+            if(paused || incoming!=a || lastAccount!=a.identity)return 19;
+            lastAccount="";LoadLastAccount();if(lastAccount!=a.identity)return 20;
+            ApplyEntry(a,true);SaveState();
+            HandleAccount(null);
+            if(!liveFailed || pending!=now+500 || incoming!=null)return 21;
+            snoozeOrigin=sent=now-5;snoozeUntil=now+240;week=new Window();
+            var otherAccount=new Entry{identity=Identity("other@example.org","demo"),label="B",primary=new Window{resets_at=now+500,used_percent=44},timestamp=DateTimeOffset.UtcNow};
+            FollowAccount(otherAccount);HandleAccount(null);
+            if(paused || pending!=0 || week!=null || lastAccount!=otherAccount.identity || snoozeUntil!=0 || sent!=0 || used!=-1 || accountLabel!="B")return 22;
+            LoadState();if(pending!=0 || snoozeUntil!=0)return 23;
+            HandleAccount(otherAccount);
+            if(liveFailed || incoming!=otherAccount)return 24;
+            ApplyEntry(otherAccount,true);SaveState();HandleAccount(new Entry{identity=""});
+            if(!paused || incoming!=null || pending!=0 || lastAccount!="" || accountLabel!="")return 25;
+            HandleAccount(a);
+            if(paused || liveFailed || pending!=0 || incoming!=a || lastAccount!=a.identity)return 26;
             return 0;
         }finally{
-            File.Delete(state);File.Delete(state+".tmp");Directory.Delete(tmp);
+            File.Delete(accountFile);File.Delete(state);File.Delete(state+".tmp");Directory.Delete(tmp);
         }
     }
     [STAThread] static int Main(string[] args) {
@@ -742,7 +829,7 @@ class Reminder {
         if(args.Contains("--live-check")){
             Directory.CreateDirectory(folder);
             var result=QueryLimits();
-            if(result==null)return 2;
+            if(result==null || result.primary==null || string.IsNullOrEmpty(result.identity))return 2;
             ApplyEntry(result,true);
             Console.WriteLine("Live: "+used+"% "+pending+" weekly "+(week==null?"n/a":week.used_percent+"%"));return 0;
         }
@@ -756,11 +843,17 @@ class Reminder {
         using(var mutex=new System.Threading.Mutex(true,@"Local\CodexResetReminder",out first)) {
             if(!first){wake.Set();return 0;}
             Directory.CreateDirectory(folder);
+            LoadLastAccount();
             LoadState();
             Application.EnableVisualStyles();
             var menu=new ContextMenuStrip();
             status=new ToolStripMenuItem(T("读取中","Loading…")){Enabled=false};
             menu.Items.Add(status);
+            var account=new ToolStripMenuItem(){Enabled=false};
+            menu.Items.Add(account);
+            menu.Opening+=delegate {
+                account.Text=paused?reason:!string.IsNullOrEmpty(accountLabel)?T("当前账号  ","Current account  ")+accountLabel:T("自动跟随 Codex 账号","Following Codex account");
+            };
             menu.Items.Add(T("立即刷新","Refresh now"),null,delegate {Poll(true);Check();});
             menu.Items.Add(T("用量详情","Usage details"),null,delegate {OpenDetails();});
             var show=menu.Items.Add(T("显示悬浮窗","Show widget"),null,delegate {OpenPanel();});
@@ -788,7 +881,7 @@ class Reminder {
                 var pulse=new Timer {Interval=750};
                 bool initial=!args.Contains("--tray");
                 pulse.Tick+=delegate {
-                    if(snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false);
+                    if(!awaitingAccount && !paused && snoozeUntil>0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=snoozeUntil)ShowNotice(snoozeOrigin,false);
                     if(nextPoll==0)Poll(true);
                     if(initial || wake.WaitOne(0)){initial=false; OpenPanel();if(args.Contains("--details") && details==null)OpenDetails();}
                     if(Due(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),pending,sent))Check();
