@@ -10,6 +10,8 @@ A small Windows widget for Codex. The ring shows the remaining five-hour allowan
 2. Sign in once with ChatGPT in the Microsoft Store version of Codex. You can then quit the desktop app and run the widget on its own. Hover to see the reset time, drag to move, double-click to hide, and click the tray icon to restore.
 3. Right-click for **Usage details**, **Alert sound**, or **Start at sign-in**. Optional sign-in startup starts in the tray.
 
+Right-click **Software updates** to check now, see the last successful check, disable automatic checks or restore a skipped version. By default, the widget checks the latest stable release on GitHub once every 24 hours while running. Failed checks retry after an hour. The request contains no Codex credentials or usage data. **Later** defers the prompt to the next daily check. **Open GitHub** opens the release page. The widget never downloads or installs updates automatically.
+
 Choose Morning light, a classical arrangement, or import a local WAV or MP3. Keep the file in place. Music previews last up to 12 seconds. Real alarms play from the beginning and loop for up to five minutes. Stop or snooze for five minutes from the popup. Short chimes and silent mode are also available.
 
 Chinese Windows display languages select Simplified Chinese. All others select English. Restart the widget after switching languages.
@@ -37,6 +39,8 @@ Run `.\build.ps1` in Windows PowerShell to produce `bin\CodexResetReminder.exe`.
 在「提醒声音」中选择晨光、古典与改编，或导入本地 WAV / MP3。请保留原文件。试听最多 12 秒，正式闹铃从头播放，循环最多 5 分钟。可点击「停止」或「5 分钟后再响」。另可选择短提示音或静音。
 
 启动时按 Windows 显示语言自动匹配。中文环境显示简体中文，其他语言显示英文。修改系统显示语言后请重启程序。
+
+右键进入「软件更新」，可查看当前版本和上次成功检查的时间、手动检查更新、关闭自动检查或撤销跳过。默认在运行时每 24 小时检查一次 GitHub 正式版，失败后 1 小时再试。检查请求不包含 Codex 登录信息或额度数据。「稍后提醒」会推迟至下一次日常检查。「前往下载」只打开发布页，程序不会自动下载或安装更新。
 
 程序通过 Windows 安装记录找到 Codex 自带的命令行工具，每分钟短暂启动一次来联网查询额度。打开用量详情或点击「立即刷新」也会查询。请保留 Codex 安装和有效登录。查询不发送模型请求。悬浮窗自动跟随当前 Codex 账号。检测到换号或退出登录时会清除旧额度、倒计时和待响提醒。右键查看当前账号，点击「立即刷新」可提前检查。程序仅用邮箱与工作区名称的本地组合哈希识别账号变化，不保存密码或访问令牌。超过三分钟未更新的数据会隐藏。提醒依据本机记录的预计重置时间，实际额度以 Codex 为准。
 

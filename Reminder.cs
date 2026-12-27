@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.1.3.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.1.3.0")]
+[assembly:System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.2.0.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.1.3\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.2.0\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -880,8 +880,219 @@ class Reminder {
             File.Delete(accountFile);File.Delete(state);File.Delete(state+".tmp");Directory.Delete(tmp);
         }
     }
+    // Update checks use only public GitHub metadata. Never fetch or run an installer.
+    const string repoPath="CiChen0929/CodexResetReminder";
+    static readonly Version currentVersion=typeof(Reminder).Assembly.GetName().Version;
+    static string updateFile=Path.Combine(folder,"updates.txt");
+    static bool autoUpdates=true,updateBusy;
+    static long nextUpdate;
+    static long lastSuccess;
+    static string available="";
+    static string skipped="";
+    static ToolStripMenuItem updateNow;
+    static Form updateDialog;
+    [System.Runtime.Serialization.DataContract]
+    class ReleaseInfo {
+        [System.Runtime.Serialization.DataMember(IsRequired=true)] public string tag_name;
+        [System.Runtime.Serialization.DataMember(IsRequired=true)] public bool draft;
+        [System.Runtime.Serialization.DataMember(IsRequired=true)] public bool prerelease;
+        [System.Runtime.Serialization.DataMember] public string body {get;set;}
+        public Version VersionNumber(){
+            string tag=tag_name??"";
+            if(draft || prerelease || tag.Length>40 || !System.Text.RegularExpressions.Regex.IsMatch(tag,@"\Av?[0-9]+\.[0-9]+\.[0-9]+\z"))return null;
+            Version v;
+            if(!Version.TryParse(tag.TrimStart('v'),out v))return null;
+            return new Version(v.Major,v.Minor,v.Build,0);
+        }
+    }
+    static ReleaseInfo ReadRelease(Stream stream){
+        var json=new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(ReleaseInfo));
+        var info=json.ReadObject(stream) as ReleaseInfo;
+        if(info==null || info.VersionNumber()==null)throw new InvalidDataException();
+        return info;
+    }
+    static ReleaseInfo LatestRelease(){
+        System.Net.ServicePointManager.SecurityProtocol=System.Net.SecurityProtocolType.Tls12;
+        var req=(System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://api.github.com/repos/"+repoPath+"/releases/latest");
+        req.UserAgent="CodexResetReminder/"+currentVersion.ToString(3);
+        req.Accept="application/vnd.github+json";
+        req.AllowAutoRedirect=false;req.Timeout=12000;req.ReadWriteTimeout=12000;
+        req.CachePolicy=new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+        using(var response=(System.Net.HttpWebResponse)req.GetResponse()){
+            if(response.StatusCode!=System.Net.HttpStatusCode.OK)throw new InvalidDataException();
+            using(var stream=response.GetResponseStream())return ReadRelease(stream);
+        }
+    }
+    static long UpdateTime(){return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}
+    static void LoadUpdates(){
+        try{
+            if(!File.Exists(updateFile))return;
+            string[] lines=File.ReadAllLines(updateFile);
+            autoUpdates=lines.Length==0 || lines[0]!="off";
+            long time;
+            nextUpdate=lines.Length>1 && long.TryParse(lines[1],out time) && time<=UpdateTime()+86400?time:0;
+            skipped=lines.Length>2?lines[2]:"";
+            if(lines.Length>3 && long.TryParse(lines[3],out time) && time>0 && time<=UpdateTime())lastSuccess=time;
+            if(lines.Length>4){
+                Version cached=new ReleaseInfo{tag_name=lines[4]}.VersionNumber();
+                if(cached!=null && cached>currentVersion)available=cached.ToString(3);
+            }
+        }catch(Exception){}
+    }
+    static bool SaveUpdates(){
+        try{
+            string tmp=updateFile+".tmp";
+            File.WriteAllLines(tmp,new[]{autoUpdates?"on":"off",nextUpdate.ToString(),skipped,lastSuccess.ToString(),available});
+            if(File.Exists(updateFile))File.Replace(tmp,updateFile,null);else File.Move(tmp,updateFile);
+            return true;
+        }catch(Exception){return false;}
+    }
+    static bool OfferUpdate(Version version,bool manual){
+        return version>currentVersion && (manual || (autoUpdates && skipped!=version.ToString(3)));
+    }
+    static string LocalNotes(string raw){
+        string text=(raw??"").Replace("\r\n","\n").Trim();
+        int split=text.IndexOf("\n### English\n",StringComparison.OrdinalIgnoreCase);
+        if(text.StartsWith("### 中文\n",StringComparison.Ordinal) && split>7){
+            text=chinese?text.Substring(7,split-7):text.Substring(split+"\n### English\n".Length);
+            int install=text.IndexOf("\n**Windows ",StringComparison.Ordinal);
+            if(install>0)text=text.Substring(0,install);
+        }
+        return text.Trim();
+    }
+    static void ShowRelease(ReleaseInfo info){
+        var version=info.VersionNumber().ToString(3);
+        var form=new Notice{Text=T("发现新版本","Update available")+" · Codex Reset Reminder",StartPosition=FormStartPosition.CenterScreen,
+            FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,BackColor=Tone(DarkDetails()?33:255),
+            Font=new Font(UiFont,13,GraphicsUnit.Pixel),AutoScaleMode=AutoScaleMode.None};
+        float scale;using(var g=Graphics.FromHwnd(IntPtr.Zero))scale=g.DpiX/96f;
+        bool dark=form.BackColor.R<100;
+        form.ForeColor=Tone(dark?240:32);
+        form.ClientSize=new Size((int)(436*scale),(int)(314*scale));
+        Func<int,int,int,int,Rectangle> rect=(x,y,w,h)=>Rectangle.Round(new RectangleF(x*scale,y*scale,w*scale,h*scale));
+        form.Controls.Add(new Label{Text="Codex Reset Reminder   v"+currentVersion.ToString(3)+"  →  v"+version,
+            Font=new Font(UiFont,16*scale,FontStyle.Bold,GraphicsUnit.Pixel),Bounds=rect(18,16,400,30)});
+        string notes=LocalNotes(info.body);
+        if(notes.Length==0)notes=T("请在 GitHub 发布页查看新版详情。","See GitHub for release details.");
+        if(notes.Length>6000)notes=notes.Substring(0,6000)+"…";
+        var body=new TextBox{Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,BorderStyle=BorderStyle.None,
+            BackColor=form.BackColor,ForeColor=form.ForeColor,Font=new Font(UiFont,13*scale,GraphicsUnit.Pixel),Bounds=rect(20,55,396,147),
+            Text=notes.Replace("\r\n","\n").Replace("\n","\r\n"),TabStop=false};
+        form.Controls.Add(body);
+        var font=new Font(UiFont,12*scale,GraphicsUnit.Pixel);
+        form.Controls.Add(new Label{Text=T("前往 GitHub 查看并选择下载。程序不会自动安装更新。","Open GitHub to choose a download. Nothing installs automatically."),
+            Font=font,Bounds=rect(18,215,404,40)});
+        Func<string,int,int,Button> add=(label,x,w)=>{
+            var b=new Button{Text=label,Font=font,Bounds=rect(x,263,w,33),FlatStyle=FlatStyle.Flat,Cursor=Cursors.Hand};
+            b.FlatAppearance.BorderColor=Tone(dark?85:215);form.Controls.Add(b);return b;
+        };
+        var later=add(T("稍后提醒","Later"),166,100);
+        var skip=add(T("跳过此版本","Skip this version"),18,138);
+        var open=add(T("前往下载","Open GitHub"),276,142);
+        open.BackColor=form.ForeColor;open.ForeColor=form.BackColor;open.FlatAppearance.BorderSize=0;
+        form.CancelButton=later;form.ActiveControl=later;
+        later.Click+=delegate{form.Close();};
+        skip.Click+=delegate{
+            skipped=version;
+            if(!SaveUpdates())MessageBox.Show(T("未能保存跳过设置。","Could not save your preference."));
+            form.Close();
+        };
+        open.Click+=delegate{
+            try{
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://github.com/"+repoPath+"/releases/tag/"+info.tag_name){UseShellExecute=true});
+                form.Close();
+            }catch(Exception){MessageBox.Show(T("无法打开浏览器。","Could not open the browser."));}
+        };
+        form.FormClosed+=delegate{updateDialog=null;};
+        form.Disposed+=delegate{font.Dispose();};
+        updateDialog=form;form.Show();
+    }
+    static void CheckUpdates(bool manual){
+        if(updateBusy || (!manual && (!autoUpdates || UpdateTime()<nextUpdate)))return;
+        if(updateDialog!=null){if(manual)updateDialog.Activate();return;}
+        if(!manual && popup!=null && !popup.IsDisposed)return;
+        updateBusy=true;updateNow.Enabled=false;updateNow.Text=T("正在检查更新…","Checking for updates…");
+        var worker=new System.ComponentModel.BackgroundWorker();
+        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs e){e.Result=LatestRelease();};
+        worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs e){
+            worker.Dispose();updateBusy=false;
+            updateNow.Enabled=true;updateNow.Text=T("检查更新","Check for updates");
+            if(!manual && !autoUpdates)return;
+            if(e.Error!=null){
+                nextUpdate=UpdateTime()+3600;SaveUpdates();
+                if(manual)MessageBox.Show(T("暂时无法连接 GitHub，请稍后重试。","Could not check GitHub. Please try again later."),"Codex Reset Reminder");
+                return;
+            }
+            var info=(ReleaseInfo)e.Result;
+            lastSuccess=UpdateTime();
+            available=info.VersionNumber()>currentVersion?info.VersionNumber().ToString(3):"";
+            nextUpdate=lastSuccess+86400;SaveUpdates();
+            if(OfferUpdate(info.VersionNumber(),manual))ShowRelease(info);
+            else if(manual)MessageBox.Show(T("暂无更新，当前版本为 v","No update available. Current version is v")+currentVersion.ToString(3),"Codex Reset Reminder");
+        };
+        worker.RunWorkerAsync();
+    }
+    static void AddUpdateMenu(ContextMenuStrip menu){
+        LoadUpdates();
+        var root=new ToolStripMenuItem(T("软件更新","Software updates")+"   v"+currentVersion.ToString(3));
+        var last=new ToolStripMenuItem{Enabled=false};
+        var undo=new ToolStripMenuItem();
+        undo.Click+=delegate{
+            skipped="";
+            if(!SaveUpdates())MessageBox.Show(T("无法保存更新偏好。","Could not save update preferences."));
+            CheckUpdates(true);
+        };
+        menu.Opening+=delegate{
+            root.Text=available!="" && skipped!=available?T("软件更新 · 新版 v","Software updates · New v")+available:T("软件更新   v","Software updates   v")+currentVersion.ToString(3);
+            undo.Visible=skipped!="" && skipped==available;
+            undo.Text=T("撤销跳过 v","Restore skipped v")+skipped;
+            last.Text=lastSuccess==0?T("尚未成功检查","Not checked yet"):T("上次检查  ","Last checked  ")+DateTimeOffset.FromUnixTimeSeconds(lastSuccess).LocalDateTime.ToString("MM/dd HH:mm");
+        };
+        updateNow=new ToolStripMenuItem(T("检查更新","Check for updates"));
+        updateNow.Click+=delegate{CheckUpdates(true);};
+        var enabled=new ToolStripMenuItem(T("自动检查更新","Automatically check for updates")){Checked=autoUpdates};
+        enabled.Click+=delegate{
+            autoUpdates=!autoUpdates;enabled.Checked=autoUpdates;
+            if(!SaveUpdates())MessageBox.Show(T("无法保存更新偏好。","Could not save update preferences."));
+        };
+        root.DropDownItems.Add(new ToolStripMenuItem(T("当前版本  v","Installed  v")+currentVersion.ToString(3)){Enabled=false});
+        root.DropDownItems.Add(last);
+        root.DropDownItems.Add(new ToolStripSeparator());
+        root.DropDownItems.Add(updateNow);root.DropDownItems.Add(enabled);root.DropDownItems.Add(undo);menu.Items.Add(root);
+    }
+    static int UpdateTest(){
+        updateFile=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString()+".txt");
+        try{
+            Version newer=new Version(1,10,0,0);
+            string json="{\"tag_name\":\"v1.10.0\",\"draft\":false,\"prerelease\":false,\"body\":\"Example\"}";
+            using(var s=new MemoryStream(Encoding.UTF8.GetBytes(json))){
+                if(ReadRelease(s).VersionNumber()!=newer)return 41;
+            }
+            if(!OfferUpdate(newer,false) || OfferUpdate(currentVersion,true) || OfferUpdate(new Version(1,1,3,0),false))return 42;
+            foreach(string tag in new[]{"v1.4.0-beta","v1.4.0/other","https://example.com","v1.4",""}){
+                if(new ReleaseInfo{tag_name=tag}.VersionNumber()!=null)return 43;
+            }
+            if(new ReleaseInfo{tag_name="v1.4.0",draft=true}.VersionNumber()!=null ||
+               new ReleaseInfo{tag_name="v1.4.0",prerelease=true}.VersionNumber()!=null)return 44;
+            string notes="### 中文\n新版\n\n### English\nNew version\n\n**Windows 10**";
+            if(LocalNotes(notes)!=T("新版","New version") || LocalNotes("Example")!="Example")return 49;
+            skipped=available="1.10.0";nextUpdate=UpdateTime()+3600;lastSuccess=UpdateTime();
+            if(!SaveUpdates())return 45;
+            skipped=available="";nextUpdate=lastSuccess=0;LoadUpdates();
+            if(available!="1.10.0" || lastSuccess==0)return 50;
+            if(OfferUpdate(newer,false) || !OfferUpdate(newer,true) || !OfferUpdate(new Version(2,0,0,0),false) || nextUpdate<=UpdateTime())return 46;
+            autoUpdates=false;SaveUpdates();autoUpdates=true;LoadUpdates();
+            if(autoUpdates || OfferUpdate(new Version(2,0,0,0),false) || !OfferUpdate(newer,true))return 47;
+            return 0;
+        }finally{File.Delete(updateFile);}
+    }
     [STAThread] static int Main(string[] args) {
         SetProcessDPIAware();
+        if(args.Contains("--update-test")){chinese=!args.Contains("en");return UpdateTest();}
+        if(args.Contains("--update-check")){
+            try{Console.WriteLine("Latest stable: "+LatestRelease().tag_name);return 0;}
+            catch(Exception e){Console.WriteLine(e.Message);return 48;}
+        }
         if(args.Contains("--preview")){
             balance=32;value="32%";clockText="4:21";
             using(var badge=Render(W,H)){badge.Save("badge.png");
@@ -981,11 +1192,12 @@ class Reminder {
                 }}catch(Exception){MessageBox.Show(T("无法修改登录启动设置。","Could not update sign-in settings."));}
             };
             menu.Items.Add(startup);
+            AddUpdateMenu(menu);
             menu.Items.Add(T("退出","Exit"),null,delegate {Application.Exit();});
             using(tray=new NotifyIcon {Icon=SystemIcons.Information,ContextMenuStrip=menu,Visible=true})
             using(var timer=new Timer {Interval=5000}) {
                 Check();
-                timer.Tick+=delegate {Check();Poll(false);};
+                timer.Tick+=delegate {Check();Poll(false);CheckUpdates(false);};
                 timer.Start();
                 tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)OpenPanel();};
                 var pulse=new Timer {Interval=750};
