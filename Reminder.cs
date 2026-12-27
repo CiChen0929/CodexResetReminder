@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.1.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.0\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.1\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -289,7 +289,37 @@ class Reminder {
         worker.RunWorkerAsync();
     }
     static bool Stale(){return latest<DateTimeOffset.UtcNow.AddMinutes(-3);}
-    class Notice:Form {protected override bool ShowWithoutActivation {get{return true;}}}
+    [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr LoadImage(IntPtr module,IntPtr id,uint kind,int w,int h,uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam);
+    static Icon LoadMark(int size){
+        var module=System.Runtime.InteropServices.Marshal.GetHINSTANCE(typeof(Reminder).Module);
+        // The compiler assigns the application's main icon resource ID 32512.
+        IntPtr h=LoadImage(module,new IntPtr(32512),1,size,size,0x8000);
+        return h==IntPtr.Zero?Icon.ExtractAssociatedIcon(Application.ExecutablePath):Icon.FromHandle(h);
+    }
+    static class AppIcons {
+        public static readonly Icon Small=LoadMark(SystemInformation.SmallIconSize.Width);
+        public static readonly Icon Large=LoadMark(SystemInformation.IconSize.Width);
+    }
+    class WidgetForm:Form {
+        public WidgetForm(){Icon=AppIcons.Large;}
+        protected override void WndProc(ref Message m){
+            if(m.Msg==0x7f){
+                m.Result=m.WParam==new IntPtr(1)?AppIcons.Large.Handle:AppIcons.Small.Handle;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+        protected override void OnHandleCreated(EventArgs e){
+            base.OnHandleCreated(e);
+            // Borderless forms also need both sizes for the taskbar and Alt+Tab.
+            SendMessage(Handle,0x80,IntPtr.Zero,AppIcons.Small.Handle);
+            SendMessage(Handle,0x80,new IntPtr(1),AppIcons.Large.Handle);
+        }
+    }
+    class Notice:WidgetForm {protected override bool ShowWithoutActivation {get{return true;}}}
     static long snoozeUntil, snoozeOrigin;
     static void ShowNotice(long time,bool test,bool early=false) {
         bool alarm=Musical() && !early;
@@ -375,7 +405,7 @@ class Reminder {
         catch(Exception){return false;}
     }
     static Color Tone(int v){return Color.FromArgb(v,v,v);}
-    class UsageView:Form {
+    class UsageView:WidgetForm {
         bool dark=DarkDetails();
         float scale;
         int hover;
@@ -1301,6 +1331,24 @@ class Reminder {
     }
     [STAThread] static int Main(string[] args) {
         SetProcessDPIAware();
+        if(args.Contains("--icon-test")){
+            foreach(int size in new[]{16,20,24,32,40,48,64,96,128,256}){
+                using(var icon=LoadMark(size)){
+                    if(icon==null || icon.Width!=size || icon.Height!=size)return 71;
+                    using(var bmp=icon.ToBitmap()){
+                        if(bmp.GetPixel(0,0).A>30 || bmp.GetPixel(size/2,size/2).A<240)return 72;
+                    }
+                }
+            }
+            using(var badge=new Badge{FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=true})
+            using(var usage=new UsageView()){
+                foreach(Form f in new Form[]{badge,usage}){
+                    if(SendMessage(f.Handle,0x7f,IntPtr.Zero,IntPtr.Zero)!=AppIcons.Small.Handle)return 73;
+                    if(SendMessage(f.Handle,0x7f,new IntPtr(1),IntPtr.Zero)!=AppIcons.Large.Handle)return 74;
+                }
+            }
+            return 0;
+        }
         if(args.Length==5 && args[0]=="--apply-update")return ApplyUpdate(args);
         if(args.Contains("--update-test")){chinese=!args.Contains("en");return UpdateTest();}
         if(args.Contains("--update-check")){
@@ -1408,7 +1456,7 @@ class Reminder {
             menu.Items.Add(startup);
             AddUpdateMenu(menu);
             menu.Items.Add(T("退出","Exit"),null,delegate {Application.Exit();});
-            using(tray=new NotifyIcon {Icon=SystemIcons.Information,ContextMenuStrip=menu,Visible=true})
+            using(tray=new NotifyIcon {Icon=AppIcons.Small,ContextMenuStrip=menu,Visible=true})
             using(var timer=new Timer {Interval=5000}) {
                 Check();
                 timer.Tick+=delegate {Check();Poll(false);CheckUpdates(false);};
