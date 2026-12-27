@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.1.1.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.1.1.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.3.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.1.3.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -214,7 +214,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.1.1\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.1.3\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -273,7 +273,7 @@ class Reminder {
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if(checking || (!force && now<nextPoll))return;
         checking=true;nextPoll=now+60;
-        if(details!=null && !details.IsDisposed)details.Invalidate();
+        if(details!=null && !details.IsDisposed)details.PaintLayer();
         var worker=new System.ComponentModel.BackgroundWorker{WorkerReportsProgress=true};
         worker.ProgressChanged+=delegate(object sender,System.ComponentModel.ProgressChangedEventArgs args){
             FollowAccount((Entry)args.UserState);
@@ -363,59 +363,165 @@ class Reminder {
         if(old!=pending || before!=used || previous!=sent || !File.Exists(state))
             SaveState();
         status.Text=paused?reason:!Stale() && pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
-        unavailable=failed; UpdatePanel(); if(details!=null && !details.IsDisposed)details.Invalidate(); if(failed) status.Text+=T("（在线查询失败）"," (offline)");
+        unavailable=failed; UpdatePanel(); if(details!=null && !details.IsDisposed)details.PaintLayer(); if(failed) status.Text+=T("（在线查询失败）"," (offline)");
         string summary=T("Codex 五小时额度\n","Codex 5h\n")+status.Text;
         tray.Text=summary.Length>63?summary.Substring(0,63):summary;
     }
     static Window week;
     static UsageView details;
+    const int DW=364,DH=278;
+    static bool DarkDetails(){
+        try{return Convert.ToInt32(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1))==0;}
+        catch(Exception){return false;}
+    }
+    static Color Tone(int v){return Color.FromArgb(v,v,v);}
     class UsageView:Form {
+        bool dark=DarkDetails();
+        float scale;
+        int hover;
+        readonly ToolTip actions=new ToolTip{InitialDelay=350,ReshowDelay=100};
+        Point drag;
+        bool moving;
         public UsageView(){
-            Text=T("Codex 用量详情","Codex usage details");BackColor=ink;DoubleBuffered=true;
-            FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
+            Text=T("Codex 用量详情","Codex usage details");DoubleBuffered=true;
+            FormBorderStyle=FormBorderStyle.None;
             StartPosition=FormStartPosition.CenterScreen;
-            using(var g=Graphics.FromHwnd(IntPtr.Zero))ClientSize=new Size((int)(360*g.DpiX/96),(int)(266*g.DpiY/96));
+            using(var g=Graphics.FromHwnd(IntPtr.Zero))scale=g.DpiX/96f;
+            ClientSize=new Size((int)Math.Round(DW*scale),(int)Math.Round(DH*scale));
+            BackColor=Tone(dark?33:255);
+
+            AddAction(2,T("关闭","Close"),delegate{Close();});
+            AddAction(1,T("立即刷新","Refresh now"),delegate{Poll(true);});
         }
-        protected override void OnKeyDown(KeyEventArgs e){if(e.KeyCode==Keys.Escape)Close();else base.OnKeyDown(e);}
-        protected override void OnPaint(PaintEventArgs e){
-            base.OnPaint(e);DrawDetails(e.Graphics,ClientSize.Width/360f);
+        void AddAction(int id,string title,EventHandler action){
+            var button=new Button{AccessibleName=title,FlatStyle=FlatStyle.Flat,TabStop=true,Cursor=Cursors.Hand,
+                Bounds=Rectangle.Round(new RectangleF((id==1?284:318)*scale,13*scale,30*scale,30*scale))};
+            button.FlatAppearance.BorderSize=0;
+            button.FlatAppearance.MouseOverBackColor=button.FlatAppearance.MouseDownBackColor=BackColor;
+            button.MouseEnter+=delegate{hover=id;PaintLayer();};
+            button.MouseLeave+=delegate{hover=0;PaintLayer();};
+            actions.SetToolTip(button,title);
+            button.Click+=action;Controls.Add(button);
+        }
+        protected override void Dispose(bool disposing){
+            if(disposing)actions.Dispose();
+            base.Dispose(disposing);
+        }
+        protected override bool ProcessCmdKey(ref Message msg,Keys key){
+            if(key==Keys.Escape){Close();return true;}
+            if(key==Keys.F5 || key==(Keys.Control|Keys.R)){Poll(true);return true;}
+            return base.ProcessCmdKey(ref msg,key);
+        }
+        protected override void OnMouseDown(MouseEventArgs e){
+            base.OnMouseDown(e);if(e.Button==MouseButtons.Left){drag=e.Location;moving=true;Capture=true;}
+        }
+        protected override void OnMouseMove(MouseEventArgs e){
+            base.OnMouseMove(e);
+            if(moving && e.Button==MouseButtons.Left)Location=new Point(Left+e.X-drag.X,Top+e.Y-drag.Y);
+        }
+        protected override void OnMouseUp(MouseEventArgs e){moving=false;Capture=false;base.OnMouseUp(e);}
+        protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x80000;return p;}}
+        protected override void OnVisibleChanged(EventArgs e){
+            base.OnVisibleChanged(e);if(Visible)PaintLayer();
+        }
+        public void PaintLayer(){
+            if(!Visible || !IsHandleCreated || Disposing || WindowState==FormWindowState.Minimized)return;
+            using(var bmp=RenderDetails(scale,dark,hover))Badge.Present(this,bmp);
         }
     }
-    static void DrawDetails(Graphics g,float scale){
+    // Keep fractional coverage in the window alpha channel. A Win32 region would
+    // clip these pixels to a hard staircase even when the drawing is antialiased.
+    static Bitmap RenderDetails(float scale,bool dark,int hover){
+        int w=(int)Math.Round(DW*scale),h=(int)Math.Round(DH*scale);
+        var bmp=new Bitmap(w,h,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        int bg=dark?33:255,edge=dark?74:213;
+        using(var g=Graphics.FromImage(bmp))
+        using(var paper=new SolidBrush(Tone(bg))){
+            g.Clear(Tone(edge));
+            g.FillRectangle(paper,1,1,w-2,h-2);
+            DrawDetails(g,scale,dark,hover);
+        }
+        int r=(int)Math.Round(16*scale);
+        for(int y=0;y<r;y++)for(int x=0;x<r;x++){
+            double dx=r-x-.5,dy=r-y-.5;
+            double coverage=r+.5-Math.Sqrt(dx*dx+dy*dy);
+            if(coverage>=2)continue;
+            int alpha=(int)Math.Round(255*Math.Max(0,Math.Min(1,coverage)));
+            int gray=(int)Math.Round(edge+(bg-edge)*Math.Max(0,coverage-1));
+            Color c=Color.FromArgb(alpha,gray,gray,gray);
+            bmp.SetPixel(x,y,c);bmp.SetPixel(w-1-x,y,c);
+            bmp.SetPixel(x,h-1-y,c);bmp.SetPixel(w-1-x,h-1-y,c);
+        }
+        return bmp;
+    }
+    static System.Drawing.Drawing2D.GraphicsPath Round(float x,float y,float w,float h,float r){
+        var p=new System.Drawing.Drawing2D.GraphicsPath();float d=r*2;
+        p.AddArc(x,y,d,d,180,90);p.AddArc(x+w-d,y,d,d,270,90);
+        p.AddArc(x+w-d,y+h-d,d,d,0,90);p.AddArc(x,y+h-d,d,d,90,90);p.CloseFigure();return p;
+    }
+    static void ActionIcon(Graphics g,int id,bool dark,bool active){
+        if(active)using(var b=new SolidBrush(Tone(dark?58:241)))g.FillEllipse(b,0,0,30,30);
+        using(var p=new Pen(Tone(dark?225:67),1.55f)){
+            p.StartCap=p.EndCap=System.Drawing.Drawing2D.LineCap.Round;
+            if(id==2){g.DrawLine(p,10,10,20,20);g.DrawLine(p,20,10,10,20);}
+            else{g.DrawArc(p,8.5f,8.5f,13,13,6,316);g.DrawLines(p,new[]{new Point(21,7),new Point(21,12),new Point(16,12)});}
+        }
+    }
+    static string ResetLabel(long end){
+        DateTime dt=DateTimeOffset.FromUnixTimeSeconds(end).LocalDateTime;
+        int days=(dt.Date-DateTime.Today).Days;
+        string day=days==0?T("今天","today"):days==1?T("明天","tomorrow"):dt.ToString(T("M月d日","MMM d"),CultureInfo.InvariantCulture);
+        return day+" "+dt.ToString("HH:mm",CultureInfo.InvariantCulture)+T(" 重置","");
+    }
+    static void DrawDetails(Graphics g,float scale,bool dark,int hover){
         g.ScaleTransform(scale,scale);
-        g.Clear(ink);g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        using(var head=new Font(UiFont,15,FontStyle.Bold,GraphicsUnit.Pixel))
+        Color fg=Tone(dark?242:30),sub=Tone(dark?178:104);
+        using(var rule=new Pen(Tone(dark?59:232)))
+        using(var head=new Font(UiFont,16,FontStyle.Bold,GraphicsUnit.Pixel))
+        using(var label=new Font(UiFont,14,FontStyle.Regular,GraphicsUnit.Pixel))
+        using(var number=new Font("Segoe UI",18,FontStyle.Bold,GraphicsUnit.Pixel))
         using(var small=new Font(UiFont,12,GraphicsUnit.Pixel))
-        using(var muted=new SolidBrush(Color.FromArgb(187,191,204)))
-        using(var right=new StringFormat{Alignment=StringAlignment.Far})
-        using(var rule=new Pen(Color.FromArgb(53,55,65))){
+        using(var primary=new SolidBrush(fg))
+        using(var muted=new SolidBrush(sub))
+        using(var right=new StringFormat{Alignment=StringAlignment.Far,FormatFlags=StringFormatFlags.NoWrap})
+        using(var track=new SolidBrush(Tone(dark?66:236))){
+
+            g.DrawString(T("用量详情","Usage details"),head,primary,19,16);
+            for(int i=1;i<=2;i++){var s=g.Save();g.TranslateTransform(i==1?284:318,13);ActionIcon(g,i,dark,hover==i);g.Restore(s);}
             long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             for(int i=0;i<2;i++){
-                int y=20+i*104;
+                int y=61+i*84;
                 long end=i==0?pending:week==null?0:week.resets_at;
                 double amount=i==0?used:week==null?-1:week.used_percent;
-                bool valid=end>now && amount>=0 && amount<=100 && !Stale();
-                var color=i==0?Color.FromArgb(129,234,198):Color.FromArgb(169,188,255);
-                using(var bright=new SolidBrush(color))
-                using(var track=new Pen(Color.FromArgb(57,60,71),6))
-                using(var bar=new Pen(color,6)){
-                    g.DrawString(i==0?T("五小时额度","5-hour limit"):T("每周额度","Weekly limit"),head,Brushes.White,20,y);
-                    g.DrawString(valid?T("剩余 ","Remaining ")+(100-amount).ToString("0.#")+"%":T("等待更新","Pending"),head,bright,340,y,right);
-                    track.StartCap=track.EndCap=bar.StartCap=bar.EndCap=System.Drawing.Drawing2D.LineCap.Round;
-                    g.DrawLine(track,24,y+38,336,y+38);
-                    if(valid && amount<100)g.DrawLine(bar,24,y+38,24+312*(float)(100-amount)/100,y+38);
-                    if(valid){
-                        g.DrawString(T("已用 ","Used ")+amount.ToString("0.#")+"%",small,muted,20,y+52);
-                        g.DrawString(T("预计重置  ","Reset  ")+Local(end),small,muted,340,y+52,right);
-                    }else g.DrawString(Stale()?T("数据已过期，请右键立即刷新","Stale data. Right-click to refresh."):end>0?T("已到预计重置时间，等待新记录","Reset time reached. Waiting for new usage data."):T("暂无用量记录","No usage data yet"),small,muted,20,y+52);
+                bool valid=end>now && amount>=0 && amount<=100 && !Stale() && !paused;
+                g.DrawString(i==0?T("五小时额度","5-hour limit"):T("每周额度","Weekly limit"),label,primary,19,y);
+                string pct=valid?(100-amount).ToString("0.#")+"%":"—";
+                g.DrawString(pct,number,primary,345,y-3,right);
+                float width=g.MeasureString(pct,number).Width;
+                if(valid)g.DrawString(T("剩余","Remaining"),small,muted,344-width,y+3,right);
+                using(var rail=Round(22,y+30,320,6,3)){
+                    g.FillPath(track,rail);
+                    if(valid && amount<100){
+                        float w=320*(float)(100-amount)/100;
+                        using(var fill=Round(22,y+30,w,6,Math.Min(3f,w/2)))g.FillPath(primary,fill);
+                    }
                 }
+                if(valid){
+                    g.DrawString(T("已用 ","Used ")+amount.ToString("0.#")+"%",small,muted,20,y+45);
+                    g.DrawString(T("","Resets ")+ResetLabel(end),small,muted,344,y+45,right);
+                }else g.DrawString(paused?reason:checking?T("正在查询…","Checking…"):liveFailed?T("暂时无法获取额度","Usage unavailable"):end>0 && end<=now?T("等待重置后的用量","Waiting for new usage"):T("暂无用量数据","No usage data"),small,muted,20,y+45);
             }
-            g.DrawLine(rule,22,106,338,106);g.DrawLine(rule,22,215,338,215);
-            g.DrawString(unavailable?T("读取失败，正在重试","Read failed. Retrying…"):latest.ToUnixTimeSeconds()>0?(live?T("在线  ","Online  "):T("本机  ","Local  "))+latest.LocalDateTime.ToString("MM/dd HH:mm:ss",CultureInfo.InvariantCulture):paused?reason:T("等待在线查询","Waiting for update"),small,muted,20,231);
-            g.DrawString(checking?T("查询中…","Checking…"):paused?T("已暂停","Paused"):liveFailed?T("在线查询失败","Offline"):T("自动更新","Auto refresh"),small,muted,340,231,right);
+            g.DrawLine(rule,22,228,342,228);
+            bool ok=!paused && !liveFailed && !Stale();
+            using(var dot=new SolidBrush(ok?Color.FromArgb(22,163,118):sub))g.FillEllipse(dot,22,250,7,7);
+            string stamp=latest.LocalDateTime.ToString("HH:mm:ss",CultureInfo.InvariantCulture);
+            g.DrawString(paused?reason:checking?T("正在刷新…","Refreshing…"):liveFailed?T("连接失败，正在重试","Offline · Retrying"):ok?T("更新于 ","Updated ")+stamp:T("等待更新","Waiting for update"),small,muted,34,245);
+            g.DrawString(paused?T("已暂停","Paused"):T("每分钟自动刷新","Refreshes every minute"),small,muted,344,245,right);
         }
     }
+
     static void OpenDetails(){
         Check();Poll(true);
         if(details==null || details.IsDisposed)details=new UsageView();
@@ -473,14 +579,15 @@ class Reminder {
         [System.Runtime.InteropServices.DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
         protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x80000;return p;}}
         public void PaintLayer(){
-            using(var bmp=Render(Width,Height)){
+            using(var bmp=Render(Width,Height))Present(this,bmp);
+        }
+        public static void Present(Form target,Bitmap bmp){
                 IntPtr dc=CreateCompatibleDC(IntPtr.Zero), h=bmp.GetHbitmap(Color.FromArgb(0)),old=SelectObject(dc,h);
                 try{
-                    var p=Location;var size=Size;var zero=Point.Empty;int blend=0x01ff0000;
-                    if(!UpdateLayeredWindow(Handle,IntPtr.Zero,ref p,ref size,dc,ref zero,0,ref blend,2))
+                    var p=target.Location;var size=bmp.Size;var zero=Point.Empty;int blend=0x01ff0000;
+                    if(!UpdateLayeredWindow(target.Handle,IntPtr.Zero,ref p,ref size,dc,ref zero,0,ref blend,2))
                         throw new System.ComponentModel.Win32Exception();
                 }finally{SelectObject(dc,old);DeleteObject(h);DeleteDC(dc);}
-            }
         }
     }
     static byte[] Chimes(int tone=0) {
@@ -797,9 +904,12 @@ class Reminder {
         }
         if(args.Contains("--wav")){File.WriteAllBytes("sample.wav",Chimes(args.Contains("--attention")?6:0));return 0;}
         if(args.Contains("--details-preview")){
-            if(args.Length==2)chinese=CultureInfo.GetCultureInfo(args[1]).TwoLetterISOLanguageName=="zh";
-            Scan();
-            using(var bmp=new Bitmap(360,266))using(var g=Graphics.FromImage(bmp)){DrawDetails(g,1);bmp.Save("details.png");}
+            if(args.Length>=2)chinese=CultureInfo.GetCultureInfo(args[1]).TwoLetterISOLanguageName=="zh";
+            if(args.Contains("demo")){
+                latest=DateTimeOffset.Now;pending=latest.ToUnixTimeSeconds()+8100;used=78;
+                week=new Window{used_percent=13,resets_at=pending+345600};
+            }else Scan();
+            using(var bmp=RenderDetails(args.Contains("125")?1.25f:1f,args.Contains("dark"),0))bmp.Save("details.png");
             return 0;
         }
         if(args.Contains("--self-test"))return SelfTest();
