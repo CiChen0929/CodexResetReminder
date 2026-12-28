@@ -24,7 +24,7 @@ Chinese Windows display languages select Simplified Chinese. All others select E
 
 ## Local data and limitations
 
-Before the scheduled reset, a drop in usage or a reset time shift of more than a minute triggers verification. The widget requests a reading about every 30 seconds and holds back the new values until at least three consistent readings span two minutes. Returning to the original usage trend or losing the connection cancels verification. Scheduled alarms still use the last confirmed time.
+When usage is zero, a later reset time is accepted immediately without an early alarm, including after standby. Otherwise a drop in usage or a reset time shift of more than a minute before the scheduled reset triggers verification. The widget requests a reading about every 30 seconds and holds back the new values until at least three consistent readings span two minutes. Returning to the original usage trend or losing the connection cancels verification. Scheduled alarms still use the last confirmed time.
 
 The widget locates the installed Codex command-line tool through Windows and runs it briefly every minute, on opening Usage details and on Refresh now. This requires internet access and a valid local sign-in. No model prompts are sent. The widget automatically follows the current Codex account. On detecting a switch or sign-out it clears the previous quota, countdown and alarms. It saves a local hash of the email and workspace name to detect changes, without storing passwords or access tokens. Data older than three minutes is hidden. Alerts use the recorded local reset time and cannot confirm availability or change quotas. A missed alert can appear on the next launch.
 
@@ -56,7 +56,7 @@ Run `.\build.ps1` in Windows PowerShell to produce `bin\CodexResetReminder.exe`.
 
 右键进入「软件更新」，可查看当前版本和上次成功检查的时间、手动检查更新、关闭自动检查或撤销跳过。默认在运行时每 24 小时检查一次 GitHub 正式版，失败后 1 小时再试。检查请求不包含 Codex 登录信息或额度数据。「稍后提醒」会推迟至下一次日常检查。只有点击「立即更新」才会下载，下载期间可取消。程序核对文件大小、GitHub 提供的 SHA-256、程序集名称和版本号，再原位替换并重启，保留已有设置。若新版在 30 秒内未确认启动，更新助手会尝试恢复并启动旧版。请把 EXE 放在有写入权限的本地文件夹。程序未签名，校验依赖 GitHub 和仓库发布者。低于 v1.3.0 的版本需要手动升级一次。
 
-在原定重置时间前，已用比例下降或重置时间偏移超过一分钟时，悬浮窗会显示「正在核实额度变动」。核实期间约每 30 秒查询一次，至少三次一致读数覆盖两分钟才采用新数据。读数恢复正常或查询失败会取消本轮核实，正常到点提醒仍按已确认的时间触发。
+已用比例为零时，待机后返回的更晚重置时间会直接更新，不触发提前响铃。其他情况下，在原定重置时间前，已用比例下降或重置时间偏移超过一分钟时，悬浮窗会显示「正在核实额度变动」。核实期间约每 30 秒查询一次，至少三次一致读数覆盖两分钟才采用新数据。读数恢复正常或查询失败会取消本轮核实，正常到点提醒仍按已确认的时间触发。
 
 程序通过 Windows 安装记录找到 Codex 自带的命令行工具，每分钟短暂启动一次来联网查询额度。打开用量详情或点击「立即刷新」也会查询。请保留 Codex 安装和有效登录。查询不发送模型请求。悬浮窗自动跟随当前 Codex 账号。检测到换号或退出登录时会清除旧额度、倒计时和待响提醒。右键查看当前账号，点击「立即刷新」可提前检查。程序仅用邮箱与工作区名称的本地组合哈希识别账号变化，不保存密码或访问令牌。超过三分钟未更新的数据会隐藏。提醒依据本机记录的预计重置时间，实际额度以 Codex 为准。
 

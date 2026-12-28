@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.10.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.10.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.11.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.11.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -122,7 +122,11 @@ class Reminder {
         if(w.resets_at>now+18120 || (pending>now && w.resets_at<=now)){
             verifying=null;return false;
         }
-        if(pending<=now || used<0 || (w.used_percent>=used && Math.Abs(w.resets_at-pending)<=60)){
+        // At zero usage the server may return "now + 5h" until the first request.
+        // A later deadline cannot restore any quota when it is already full.
+        bool idleWindow=used==0 && w.resets_at>=pending;
+        if(pending<=now || used<0 || idleWindow ||
+           (w.used_percent>=used && Math.Abs(w.resets_at-pending)<=60)){
             verifying=null;return true;
         }
         // A transient second quota window can persist across several refreshes.
@@ -252,7 +256,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.10\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.11\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -1140,6 +1144,33 @@ class Reminder {
             primary=new Window{resets_at=reset,used_percent=amount,window_minutes=300},
             secondary=new Window{resets_at=reset+500000,used_percent=weekly,window_minutes=10080}};
     }
+    static int StandbyQuotaTest(){
+        // Wake after the previous quota expired, then poll an idle, rolling window.
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long start=now-390;
+        pending=start-36000;used=35;
+        if(ApplyServerSample(Reading(start,start+18000,0,14),start))return 161;
+        for(int secs=71;secs<=390;secs+=31){
+            long t=start+secs;
+            if(ApplyServerSample(Reading(t,t+18000,0,14),t))return 162;
+        }
+        if(verifying!=null || Stale() || used!=0 || pending<=now)return 163;
+        if(ApplyServerSample(Reading(now,now+17981,8,14),now) ||
+           verifying!=null || Stale() || used!=8 || pending!=now+17981)return 164;
+        // Exact wake trace: 23:14:16 zero usage, first active window at 23:20:29.
+        ClearUsage();
+        ApplyServerSample(Reading(start,start+18000,0,14),start);
+        if(ApplyServerSample(Reading(now, start+18000+373,8,14),now) ||
+           verifying!=null || Stale() || used!=8 || pending!=start+18000+373)return 165;
+        if(ApplyServerSample(Reading(now+1,now+18001,0,0),now+1) ||
+           verifying==null || used!=8)return 166;
+        ClearUsage();
+        pending=start+18000;used=0;
+        if(ApplyServerSample(Reading(now,now+20000,0,14),now) || pending!=start+18000)return 167;
+        if(ApplyServerSample(Reading(now,now+17981,9,14),now) ||
+           verifying!=null || Stale() || used!=9)return 168;
+        return 0;
+    }
     static int QuotaTest(){
         const long t=1800000000, old=t+14994, alternate=t+18005;
         ApplyServerSample(Reading(t,old,22,49),t);
@@ -1828,6 +1859,7 @@ class Reminder {
             using(var bmp=RenderDetails(args.Contains("125")?1.25f:1f,args.Contains("dark"),0))bmp.Save("details.png");
             return 0;
         }
+        if(args.Contains("--standby-quota-test"))return StandbyQuotaTest();
         if(args.Contains("--quota-test"))return QuotaTest();
         if(args.Contains("--power-test"))return PowerMenuTest();
         if(args.Contains("--lock-test"))return LockMenuTest();
