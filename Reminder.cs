@@ -7,8 +7,8 @@ using System.Windows.Forms;
 using System.Globalization;
 using Microsoft.Win32;
 
-[assembly:System.Reflection.AssemblyVersion("1.3.9.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.9.0")]
+[assembly:System.Reflection.AssemblyVersion("1.3.10.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.3.10.0")]
 [assembly:System.Reflection.AssemblyProduct("Codex Reset Reminder")]
 class Reminder {
     static bool chinese=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="zh";
@@ -27,7 +27,7 @@ class Reminder {
     static ToolStripMenuItem status, startup;
     static long pending, sent, used=-1;
     static bool Early(long now,long old,long next,long before,long after) {
-        return old>now && next>now && Math.Abs(next-old)>60 && before>after && after>=0;
+        return old>now && next>now && next-old>60 && before>after && after>=0;
     }
     static DateTimeOffset latest=DateTimeOffset.FromUnixTimeSeconds(0);
     static string percent="";
@@ -110,6 +110,43 @@ class Reminder {
     static bool live,checking,liveFailed;
     static long nextPoll;
     static Entry incoming;
+    // Only committed samples may change the countdown, saved state or alarm.
+    sealed class PendingChange {
+        public long first,last,reset;
+        public int count;
+        public double percent;
+    }
+    static PendingChange verifying;
+    static bool AcceptReading(Entry e,long now){
+        var w=e.primary;
+        if(w.resets_at>now+18120 || (pending>now && w.resets_at<=now)){
+            verifying=null;return false;
+        }
+        if(pending<=now || used<0 || (w.used_percent>=used && Math.Abs(w.resets_at-pending)<=60)){
+            verifying=null;return true;
+        }
+        // A transient second quota window can persist across several refreshes.
+        // A return to the original window, a failure or a long gap breaks the streak.
+        if(verifying==null || now<verifying.last || now-verifying.last>90 ||
+           Math.Abs(w.resets_at-verifying.reset)>60 || w.used_percent<verifying.percent){
+            verifying=new PendingChange{first=now,last=now,reset=w.resets_at,count=1,percent=w.used_percent};
+        }else{
+            verifying.percent=w.used_percent;
+            if(now-verifying.last>=20){verifying.last=now;verifying.count++;}
+            if(verifying.count>=3 && now-verifying.first>=120){
+                verifying=null;return true;
+            }
+        }
+        nextPoll=Math.Min(nextPoll,now+30);
+        return false;
+    }
+    static bool ApplyServerSample(Entry e,long now){
+        if(e==null || e.primary==null || e.timestamp<latest){verifying=null;return false;}
+        if(!AcceptReading(e,now))return false;
+        long old=pending,before=used;
+        ApplyEntry(e,true);
+        return Early(now,old,pending,before,used);
+    }
     static void ApplyEntry(Entry e,bool fromServer){
         if(e==null || e.timestamp<latest)return;
         if(!fromServer && e.timestamp<DateTimeOffset.UtcNow.AddMinutes(-3) &&
@@ -198,6 +235,7 @@ class Reminder {
         return at>0?email.Substring(0,1)+"***"+email.Substring(at):"ChatGPT";
     }
     static void ClearUsage(){
+        verifying=null;
         live=false;latest=DateTimeOffset.FromUnixTimeSeconds(0);week=null;
         pending=sent=snoozeUntil=snoozeOrigin=0;snoozeEarly=false;used=-1;percent="";accountLabel="";
         if(popup!=null && !popup.IsDisposed)popup.Close();
@@ -214,7 +252,7 @@ class Reminder {
             try{
                 p.BeginErrorReadLine();
                 p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.9\"}}}");
+                p.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usage_widget\",\"version\":\"1.3.10\"}}}");
                 var watch=System.Diagnostics.Stopwatch.StartNew();
                 for(int i=0;i<32;i++){
                     var task=p.StandardOutput.ReadLineAsync();
@@ -268,6 +306,7 @@ class Reminder {
             if(!paused && item.primary!=null)incoming=item;
         }
         liveFailed=incoming==null && !paused;
+        if(incoming==null)verifying=null;
     }
     static void Poll(bool force){
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -547,13 +586,15 @@ class Reminder {
         ObserveWake(now);
         long old=pending, previous=sent, before=used;
         bool failed=liveFailed && !paused;
-        if(incoming!=null){ApplyEntry(incoming,true);incoming=null;}
+        bool early=false;
+        if(incoming!=null){early=ApplyServerSample(incoming,now);incoming=null;}
+        if(pending<=now)verifying=null;
         long due=paused || awaitingAccount?0:Due(now,pending,sent)?pending:(Due(now,old,sent)?old:0);
         if(due>0){ShowNotice(due,false);sent=due;nextPoll=0;}
-        if(!failed && Early(now,old,pending,before,used)) ShowNotice(now,false,true);
+        else if(early && !failed && !paused && !awaitingAccount)ShowNotice(now,false,true);
         if(old!=pending || before!=used || previous!=sent || !File.Exists(state))
             SaveState();
-        status.Text=paused?reason:!Stale() && pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
+        status.Text=paused?reason:verifying!=null?T("正在核实额度变动","Verifying quota change"):!Stale() && pending>now?T("预计重置 ","Reset ")+Local(pending)+percent:T("等待新一轮用量记录","Waiting for usage data");
         unavailable=failed; UpdatePanel(); if(details!=null && !details.IsDisposed)details.PaintLayer(); if(failed) status.Text+=T("（在线查询失败）"," (offline)");
         string summary=T("Codex 五小时额度\n","Codex 5h\n")+status.Text;
         tray.Text=summary.Length>63?summary.Substring(0,63):summary;
@@ -708,7 +749,7 @@ class Reminder {
             bool ok=!paused && !liveFailed && !Stale();
             using(var dot=new SolidBrush(ok?Color.FromArgb(22,163,118):sub))g.FillEllipse(dot,22,250,7,7);
             string stamp=latest.LocalDateTime.ToString("HH:mm:ss",CultureInfo.InvariantCulture);
-            g.DrawString(paused?reason:checking?T("正在刷新…","Refreshing…"):liveFailed?T("连接失败，正在重试","Offline · Retrying"):ok?T("更新于 ","Updated ")+stamp:T("等待更新","Waiting for update"),small,muted,34,245);
+            g.DrawString(paused?reason:checking?T("正在刷新…","Refreshing…"):liveFailed?T("连接失败，正在重试","Offline · Retrying"):verifying!=null?T("正在核实额度变动","Verifying quota change"):ok?T("更新于 ","Updated ")+stamp:T("等待更新","Waiting for update"),small,muted,34,245);
             g.DrawString(paused?T("已暂停","Paused"):T("每分钟自动刷新","Refreshes every minute"),small,muted,344,245,right);
         }
     }
@@ -1093,6 +1134,44 @@ class Reminder {
         }finally{
             File.Delete(soundFile);File.Delete(soundFile+".tmp");soundFile=original;
         }
+    }
+    static Entry Reading(long time,long reset,int amount,int weekly){
+        return new Entry{timestamp=DateTimeOffset.FromUnixTimeSeconds(time),
+            primary=new Window{resets_at=reset,used_percent=amount,window_minutes=300},
+            secondary=new Window{resets_at=reset+500000,used_percent=weekly,window_minutes=10080}};
+    }
+    static int QuotaTest(){
+        const long t=1800000000, old=t+14994, alternate=t+18005;
+        ApplyServerSample(Reading(t,old,22,49),t);
+        // Replay 22 -> 1 -> 26 -> 1 with different reset times and weekly data.
+        for(int round=0;round<2;round++){
+            long start=t+1+round*70;
+            foreach(int offset in new[]{0,1,20,44}){
+                long at=start+offset;
+                if(ApplyServerSample(Reading(at,alternate,1,0),at) || pending!=old ||
+                   used!=22+4*round || week.used_percent!=49+round || verifying==null)return 141;
+            }
+            if(ApplyServerSample(Reading(start+51,old,26+4*round,50+round),start+51) ||
+               verifying!=null || pending!=old || used!=26+4*round)return 142;
+        }
+        long n=t+160;
+        if(ApplyServerSample(Reading(n,old,0,0),n) || used!=30)return 143;
+        if(ApplyServerSample(Reading(n+1,n-1,0,0),n+1) || pending!=old)return 144;
+        if(ApplyServerSample(Reading(n+2,alternate,1,0),n+2))return 145;
+        HandleAccount(null);
+        if(verifying!=null)return 146;
+        if(ApplyServerSample(Reading(n+60,alternate,1,0),n+60) ||
+           ApplyServerSample(Reading(n+120,alternate,2,0),n+120) ||
+           !ApplyServerSample(Reading(n+180,alternate,3,0),n+180) || pending!=alternate)return 147;
+        if(ApplyServerSample(Reading(n+181,alternate,4,0),n+181))return 148;
+        if(ApplyServerSample(Reading(n+182,old,0,0),n+182) ||
+           ApplyServerSample(Reading(n+302,old,0,0),n+302) || verifying.count!=1)return 149;
+        ClearUsage();if(verifying!=null)return 150;
+        ApplyServerSample(Reading(t,t+30,95,70),t);
+        ApplyServerSample(Reading(t+1,t+17000,0,70),t+1);
+        if(!Due(t+30,pending,0) || ApplyServerSample(Reading(t+30,t+17000,0,70),t+30) ||
+           verifying!=null || pending!=t+17000)return 151;
+        return 0;
     }
     static int PowerMenuTest(){
         string tmp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
@@ -1749,6 +1828,7 @@ class Reminder {
             using(var bmp=RenderDetails(args.Contains("125")?1.25f:1f,args.Contains("dark"),0))bmp.Save("details.png");
             return 0;
         }
+        if(args.Contains("--quota-test"))return QuotaTest();
         if(args.Contains("--power-test"))return PowerMenuTest();
         if(args.Contains("--lock-test"))return LockMenuTest();
         if(args.Contains("--wake-test"))return WakeTest();
